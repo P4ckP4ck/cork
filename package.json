@@ -1,0 +1,47 @@
+{
+  "name": "cork",
+  "version": "1.0.0",
+  "description": "Local-first Kanban board & CLI for human-agent collaboration",
+  "author": "P4ckP4ck",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/P4ckP4ck/cork.git"
+  },
+  "homepage": "https://github.com/P4ckP4ck/cork#readme",
+  "bugs": {
+    "url": "https://github.com/P4ckP4ck/cork/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "cork": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "kanban",
+    "backlog",
+    "cli",
+    "coding-agents",
+    "ai-agents",
+    "local-first",
+    "task-board"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "dev": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0"
+  }
+}

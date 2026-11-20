@@ -1,0 +1,724 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { exec } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  getAgentInstructionStatus,
+  injectAgentInstructions,
+} from './agent-instructions.js';
+import {
+  clearServerInfo,
+  isSameProjectPath,
+  listProjectsWithStats,
+  normalizeProjectPath,
+  readRegistry,
+  registerProject,
+  unregisterProject,
+  writeServerInfo,
+} from './registry.js';
+import { BoardStorage } from './storage.js';
+import { Priority } from './types.js';
+
+declare const __CORK_UI_HTML__: string | undefined;
+
+const __dirname = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+
+export interface StartServerOptions {
+  port?: number;
+  shouldOpen?: boolean;
+  registerAsSharedServer?: boolean;
+  defaultProject?: string;
+}
+
+export interface RunningServerHandle {
+  port: number;
+  url: string;
+  close: () => Promise<void>;
+}
+
+interface ProjectContext {
+  projectPath: string;
+  storage: BoardStorage;
+  sseClients: Set<http.ServerResponse>;
+  watcher: fs.FSWatcher | null;
+  watchTimer: NodeJS.Timeout | null;
+}
+
+class BadRequestError extends Error {}
+
+function readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+    });
+    req.on('end', () => {
+      if (!raw.trim()) return resolve({});
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(new BadRequestError('Request body must be a JSON object'));
+        }
+        resolve(parsed as Record<string, unknown>);
+      } catch {
+        reject(new BadRequestError('Invalid JSON request body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(data));
+}
+
+export function openBrowser(url: string): void {
+  const cmd =
+    process.platform === 'darwin'
+      ? `open "${url}"`
+      : process.platform === 'win32'
+        ? `start "" "${url}"`
+        : `xdg-open "${url}"`;
+  exec(cmd, () => {});
+}
+
+function projectKey(dirPath: string): string {
+  const norm = normalizeProjectPath(dirPath);
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function parseSubmittedProjectPath(raw: string): string {
+  const trimmed = raw.trim();
+  const direct = normalizeProjectPath(trimmed);
+  if (isExistingDirectory(direct)) {
+    return direct;
+  }
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    const unquoted = trimmed.slice(1, -1).trim();
+    if (unquoted) {
+      return normalizeProjectPath(unquoted);
+    }
+  }
+  return direct;
+}
+
+function isBoardStorage(value: unknown): value is BoardStorage {
+  return (
+    value instanceof BoardStorage ||
+    (typeof value === 'object' &&
+      value !== null &&
+      typeof (value as BoardStorage).dirPath === 'string' &&
+      typeof (value as BoardStorage).readBoard === 'function' &&
+      typeof (value as BoardStorage).ensureInitialized === 'function')
+  );
+}
+
+function resolveStartParams(
+  storageOrOptions?: BoardStorage | StartServerOptions,
+  portOrOptions: number | StartServerOptions = 4173,
+  shouldOpen = true
+): {
+  defaultProjectPath: string;
+  initialStorage: BoardStorage;
+  preferredPort: number;
+  openOnStart: boolean;
+  registerAsSharedServer: boolean;
+} {
+  let providedStorage: BoardStorage | undefined;
+  let opts: StartServerOptions = {};
+
+  if (isBoardStorage(storageOrOptions)) {
+    providedStorage = storageOrOptions;
+    if (typeof portOrOptions === 'object' && portOrOptions !== null) {
+      opts = portOrOptions;
+    } else {
+      opts = { port: portOrOptions, shouldOpen };
+    }
+  } else if (storageOrOptions && typeof storageOrOptions === 'object') {
+    opts = storageOrOptions;
+  } else if (typeof portOrOptions === 'object' && portOrOptions !== null) {
+    opts = portOrOptions;
+  }
+
+  const defaultProjectPath = opts.defaultProject
+    ? normalizeProjectPath(opts.defaultProject)
+    : providedStorage
+      ? normalizeProjectPath(path.dirname(providedStorage.dirPath))
+      : normalizeProjectPath(process.cwd());
+
+  const initialStorage =
+    providedStorage &&
+    isSameProjectPath(path.dirname(providedStorage.dirPath), defaultProjectPath)
+      ? providedStorage
+      : new BoardStorage(defaultProjectPath);
+
+  return {
+    defaultProjectPath,
+    initialStorage,
+    preferredPort: opts.port ?? 4173,
+    openOnStart: opts.shouldOpen ?? true,
+    registerAsSharedServer: Boolean(opts.registerAsSharedServer),
+  };
+}
+
+export async function startServer(
+  options?: StartServerOptions
+): Promise<RunningServerHandle>;
+export async function startServer(
+  storage: BoardStorage,
+  options?: StartServerOptions
+): Promise<RunningServerHandle>;
+export async function startServer(
+  storage: BoardStorage,
+  preferredPort?: number,
+  shouldOpen?: boolean
+): Promise<RunningServerHandle>;
+export async function startServer(
+  storageOrOptions?: BoardStorage | StartServerOptions,
+  portOrOptions: number | StartServerOptions = 4173,
+  shouldOpen = true
+): Promise<RunningServerHandle> {
+  const {
+    defaultProjectPath,
+    initialStorage,
+    preferredPort,
+    openOnStart,
+    registerAsSharedServer,
+  } = resolveStartParams(storageOrOptions, portOrOptions, shouldOpen);
+
+  const uiHtmlPath = path.join(__dirname, 'ui.html');
+  const projectContexts = new Map<string, ProjectContext>();
+
+  const broadcast = (ctx: ProjectContext, event: string, payload: unknown) => {
+    const msg = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of ctx.sseClients) {
+      try {
+        client.write(msg);
+      } catch {
+        ctx.sseClients.delete(client);
+      }
+    }
+  };
+
+  const closeContext = (key: string) => {
+    const ctx = projectContexts.get(key);
+    if (!ctx) return;
+
+    if (ctx.watchTimer) {
+      clearTimeout(ctx.watchTimer);
+      ctx.watchTimer = null;
+    }
+    if (ctx.watcher) {
+      try {
+        ctx.watcher.close();
+      } catch {
+        // ignore watcher close errors
+      }
+      ctx.watcher = null;
+    }
+    for (const client of ctx.sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore client close errors
+      }
+    }
+    ctx.sseClients.clear();
+    projectContexts.delete(key);
+  };
+
+  const getOrCreateContext = (projectPath: string, prebuiltStorage?: BoardStorage): ProjectContext => {
+    const normalized = normalizeProjectPath(projectPath);
+    const key = projectKey(normalized);
+    const existing = projectContexts.get(key);
+    if (existing) return existing;
+
+    const storage = prebuiltStorage ?? new BoardStorage(normalized);
+    storage.ensureInitialized();
+
+    const ctx: ProjectContext = {
+      projectPath: normalized,
+      storage,
+      sseClients: new Set<http.ServerResponse>(),
+      watcher: null,
+      watchTimer: null,
+    };
+
+    try {
+      const watcher = fs.watch(storage.dirPath, (_eventType, filename) => {
+        if (!filename || filename.endsWith('.tmp')) return;
+        if (ctx.watchTimer) clearTimeout(ctx.watchTimer);
+        ctx.watchTimer = setTimeout(() => {
+          broadcast(ctx, 'sync', { file: filename, ts: Date.now() });
+        }, 80);
+      });
+      watcher.on('error', () => {
+        // Guard against unhandled error if watched dir is deleted externally
+      });
+      ctx.watcher = watcher;
+    } catch {
+      ctx.watcher = null;
+    }
+
+    projectContexts.set(key, ctx);
+    return ctx;
+  };
+
+  const resolveAuthorizedProject = (
+    reqUrl: URL
+  ): { projectPath: string } | { errorStatus: number; errorMessage: string } => {
+    const rawParam = reqUrl.searchParams.get('project');
+    const requested =
+      rawParam && rawParam.trim()
+        ? normalizeProjectPath(rawParam.trim())
+        : defaultProjectPath;
+
+    const isDefault = isSameProjectPath(requested, defaultProjectPath);
+    const registeredMatch = readRegistry().projects.find((p) =>
+      isSameProjectPath(p.path, requested)
+    );
+
+    if (!isDefault && !registeredMatch) {
+      return { errorStatus: 404, errorMessage: 'Project is not registered' };
+    }
+
+    const canonicalPath = registeredMatch ? registeredMatch.path : defaultProjectPath;
+
+    if (!isExistingDirectory(canonicalPath)) {
+      return { errorStatus: 404, errorMessage: 'Project directory does not exist' };
+    }
+
+    return { projectPath: canonicalPath };
+  };
+
+  const defaultCtx = getOrCreateContext(defaultProjectPath, initialStorage);
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = reqUrl.pathname;
+    const method = req.method || 'GET';
+
+    const getProjectCtxOrRespond = (): ProjectContext | null => {
+      const resolved = resolveAuthorizedProject(reqUrl);
+      if ('errorStatus' in resolved) {
+        sendJson(res, resolved.errorStatus, { error: resolved.errorMessage });
+        return null;
+      }
+      return getOrCreateContext(resolved.projectPath);
+    };
+
+    try {
+      // Frontend HTML
+      if (method === 'GET' && pathname === '/') {
+        const html = fs.existsSync(uiHtmlPath)
+          ? fs.readFileSync(uiHtmlPath, 'utf-8')
+          : typeof __CORK_UI_HTML__ !== 'undefined'
+            ? __CORK_UI_HTML__
+            : '';
+        if (!html) {
+          return sendJson(res, 500, { error: 'UI HTML bundle is unavailable' });
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(html);
+        return;
+      }
+
+      // Health probe
+      if (method === 'GET' && pathname === '/api/health') {
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'cork',
+          pid: process.pid,
+          defaultProject: defaultProjectPath,
+        });
+      }
+
+      // Global project registry routes
+      if (method === 'GET' && pathname === '/api/projects') {
+        return sendJson(res, 200, {
+          defaultProject: defaultProjectPath,
+          projects: listProjectsWithStats(),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/projects') {
+        const body = await readBody(req);
+        if (typeof body.path !== 'string' || !body.path.trim()) {
+          return sendJson(res, 400, { error: 'Project path is required' });
+        }
+        const normalized = parseSubmittedProjectPath(body.path);
+        if (!isExistingDirectory(normalized)) {
+          return sendJson(res, 400, { error: `Directory does not exist: ${normalized}` });
+        }
+        const project = registerProject(normalized);
+        new BoardStorage(project.path).ensureInitialized();
+        return sendJson(res, 201, {
+          project,
+          projects: listProjectsWithStats(),
+        });
+      }
+
+      if (method === 'DELETE' && pathname === '/api/projects') {
+        const body = await readBody(req);
+        const rawPath =
+          typeof body.path === 'string' ? body.path : reqUrl.searchParams.get('path');
+        if (!rawPath || !rawPath.trim()) {
+          return sendJson(res, 400, { error: 'Project path is required' });
+        }
+        const normalized = normalizeProjectPath(rawPath.trim());
+        unregisterProject(normalized);
+        if (!isSameProjectPath(normalized, defaultProjectPath)) {
+          closeContext(projectKey(normalized));
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          projects: listProjectsWithStats(),
+        });
+      }
+
+      // SSE live stream (per project)
+      if (method === 'GET' && pathname === '/api/events') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(`event: connected\ndata: {"ok":true}\n\n`);
+        ctx.sseClients.add(res);
+        req.on('close', () => ctx.sseClients.delete(res));
+        return;
+      }
+
+      // Read active backlog
+      if (method === 'GET' && pathname === '/api/board') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        const board = ctx.storage.readBoard();
+        return sendJson(res, 200, {
+          projectName: path.basename(ctx.projectPath) || ctx.projectPath,
+          projectPath: ctx.projectPath,
+          files: {
+            dir: ctx.storage.dirName,
+            backlog: ctx.storage.backlogFilename,
+            archive: ctx.storage.archiveFilename,
+          },
+          board,
+        });
+      }
+
+      // Read archive (lazy loaded)
+      if (method === 'GET' && (pathname === '/api/archive' || pathname === '/api/history')) {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        return sendJson(res, 200, ctx.storage.readArchive());
+      }
+
+      // Agent instructions inspection & injection
+      if (method === 'GET' && pathname === '/api/agent-instructions') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        return sendJson(res, 200, getAgentInstructionStatus(ctx.projectPath));
+      }
+
+      if (method === 'POST' && pathname === '/api/agent-instructions') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        const body = await readBody(req);
+        if (
+          !Array.isArray(body.files) ||
+          body.files.length === 0 ||
+          !body.files.every((f) => typeof f === 'string')
+        ) {
+          return sendJson(res, 400, { error: 'files must be a non-empty array of file paths' });
+        }
+        const updateExisting = Boolean(body.updateExisting);
+        const results = body.files.map((file) =>
+          injectAgentInstructions(ctx.projectPath, file, { updateExisting })
+        );
+        return sendJson(res, 200, {
+          results,
+          targets: getAgentInstructionStatus(ctx.projectPath).targets,
+        });
+      }
+
+      // Categories CRUD (match /reorder BEFORE /:id)
+      if (method === 'POST' && pathname === '/api/categories') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        const body = await readBody(req);
+        if (typeof body.name !== 'string' || !body.name.trim()) {
+          return sendJson(res, 400, { error: 'Name is required' });
+        }
+        const cat = ctx.storage.addCategory(body.name);
+        return sendJson(res, 201, cat);
+      }
+
+      if (method === 'PATCH' && pathname === '/api/categories/reorder') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        const body = await readBody(req);
+        if (
+          !Array.isArray(body.orderedIds) ||
+          !body.orderedIds.every((id) => typeof id === 'string')
+        ) {
+          return sendJson(res, 400, { error: 'orderedIds must be an array of strings' });
+        }
+        const categories = ctx.storage.reorderCategories(body.orderedIds);
+        return sendJson(res, 200, { categories });
+      }
+
+      if (pathname.startsWith('/api/categories/')) {
+        const catId = decodeURIComponent(pathname.slice('/api/categories/'.length));
+        if (catId && !catId.includes('/')) {
+          if (method === 'PATCH') {
+            const ctx = getProjectCtxOrRespond();
+            if (!ctx) return;
+            const body = await readBody(req);
+            if (typeof body.name !== 'string' || !body.name.trim()) {
+              return sendJson(res, 400, { error: 'Name is required' });
+            }
+            const updated = ctx.storage.updateCategory(catId, body.name);
+            return updated
+              ? sendJson(res, 200, updated)
+              : sendJson(res, 404, { error: 'Category not found' });
+          }
+          if (method === 'DELETE') {
+            const ctx = getProjectCtxOrRespond();
+            if (!ctx) return;
+            const ok = ctx.storage.deleteCategory(catId);
+            return ok
+              ? sendJson(res, 200, { ok: true })
+              : sendJson(res, 400, { error: 'Could not delete category' });
+          }
+        }
+      }
+
+      // Tasks CRUD
+      if (method === 'POST' && pathname === '/api/tasks') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        const body = await readBody(req);
+        if (typeof body.title !== 'string' || !body.title.trim()) {
+          return sendJson(res, 400, { error: 'Title is required' });
+        }
+        const task = ctx.storage.addTask({
+          title: body.title,
+          category:
+            typeof body.categoryId === 'string'
+              ? body.categoryId
+              : typeof body.category === 'string'
+                ? body.category
+                : undefined,
+          priority: (['low', 'normal', 'high'].includes(body.priority as string)
+            ? body.priority
+            : 'normal') as Priority,
+          description: typeof body.description === 'string' ? body.description : '',
+          createdBy: body.createdBy === 'agent' ? 'agent' : 'human',
+          done: typeof body.done === 'boolean' ? body.done : false,
+        });
+        return sendJson(res, 201, task);
+      }
+
+      // Archive all completed tasks
+      if (method === 'POST' && pathname === '/api/tasks/archive') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        const archived = ctx.storage.archiveDoneTasks('human');
+        return sendJson(res, 200, {
+          archivedCount: archived.length,
+          archivedIds: archived.map((t) => t.id),
+        });
+      }
+
+      // Single task (Archive, Reopen, Update, Delete)
+      if (pathname.startsWith('/api/tasks/')) {
+        const rest = pathname.slice('/api/tasks/'.length);
+        if (rest.endsWith('/reopen') && method === 'POST') {
+          const ctx = getProjectCtxOrRespond();
+          if (!ctx) return;
+          const taskId = decodeURIComponent(rest.replace(/\/reopen$/, ''));
+          const restored = ctx.storage.reopenTask(taskId);
+          return restored
+            ? sendJson(res, 200, restored)
+            : sendJson(res, 404, { error: 'Task not found' });
+        }
+
+        if (rest.endsWith('/archive') && method === 'POST') {
+          const ctx = getProjectCtxOrRespond();
+          if (!ctx) return;
+          const taskId = decodeURIComponent(rest.replace(/\/archive$/, ''));
+          const archived = ctx.storage.archiveDoneTasks('human', taskId);
+          return archived.length > 0
+            ? sendJson(res, 200, archived[0])
+            : sendJson(res, 404, { error: 'Task not found' });
+        }
+
+        const taskId = decodeURIComponent(rest);
+        if (taskId && !rest.includes('/')) {
+          if (method === 'PATCH') {
+            const ctx = getProjectCtxOrRespond();
+            if (!ctx) return;
+            const body = await readBody(req);
+            const updated = ctx.storage.updateTask(taskId, {
+              title: typeof body.title === 'string' ? body.title : undefined,
+              description: typeof body.description === 'string' ? body.description : undefined,
+              priority: ['low', 'normal', 'high'].includes(body.priority as string)
+                ? (body.priority as Priority)
+                : undefined,
+              category: typeof body.categoryId === 'string' ? body.categoryId : undefined,
+              done: typeof body.done === 'boolean' ? body.done : undefined,
+              targetIndex: typeof body.targetIndex === 'number' ? body.targetIndex : undefined,
+              beforeTaskId:
+                typeof body.beforeTaskId === 'string' || body.beforeTaskId === null
+                  ? body.beforeTaskId
+                  : undefined,
+            });
+            return updated
+              ? sendJson(res, 200, updated)
+              : sendJson(res, 404, { error: 'Task not found' });
+          }
+
+          if (method === 'DELETE') {
+            const ctx = getProjectCtxOrRespond();
+            if (!ctx) return;
+            const ok = ctx.storage.deleteTask(taskId);
+            return ok
+              ? sendJson(res, 200, { ok: true })
+              : sendJson(res, 404, { error: 'Task not found' });
+          }
+        }
+      }
+
+      sendJson(res, 404, { error: 'Route not found' });
+    } catch (err) {
+      if (err instanceof BadRequestError) {
+        return sendJson(res, 400, { error: err.message });
+      }
+      sendJson(res, 500, { error: String(err) });
+    }
+  });
+
+  let closingPromise: Promise<void> | null = null;
+  let onSignal: (() => void) | null = null;
+
+  const cleanupAllContexts = () => {
+    for (const key of [...projectContexts.keys()]) {
+      closeContext(key);
+    }
+  };
+
+  server.on('close', () => {
+    cleanupAllContexts();
+    if (registerAsSharedServer) {
+      try {
+        clearServerInfo(process.pid);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  });
+
+  const close = (): Promise<void> => {
+    if (closingPromise) return closingPromise;
+    closingPromise = new Promise<void>((resolve, reject) => {
+      if (onSignal) {
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+        onSignal = null;
+      }
+
+      cleanupAllContexts();
+      if (registerAsSharedServer) {
+        try {
+          clearServerInfo(process.pid);
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+
+      server.closeAllConnections?.();
+      server.close((err) => {
+        if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+          reject(err);
+        } else {
+          resolve();
+        }
+      });
+    });
+    return closingPromise;
+  };
+
+  // Find a free port starting at preferredPort (port 0 binds an ephemeral port)
+  const listenOnFreePort = (port: number): Promise<number> =>
+    new Promise((resolve, reject) => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        if (err.code === 'EADDRINUSE' && port !== 0) {
+          resolve(listenOnFreePort(port + 1));
+        } else {
+          reject(err);
+        }
+      };
+      server.once('error', onError);
+      server.listen(port, '127.0.0.1', () => {
+        server.off('error', onError);
+        const addr = server.address();
+        const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+        resolve(boundPort);
+      });
+    });
+
+  const activePort = await listenOnFreePort(preferredPort);
+  const url = `http://127.0.0.1:${activePort}`;
+
+  if (registerAsSharedServer) {
+    writeServerInfo({
+      pid: process.pid,
+      port: activePort,
+      url,
+      startedAt: new Date().toISOString(),
+    });
+    onSignal = () => {
+      clearServerInfo(process.pid);
+      void close().finally(() => process.exit(0));
+    };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+  }
+
+  console.log(`\n  cork running for: ${defaultProjectPath}`);
+  console.log(`  UI:      ${url}`);
+  console.log(`  Backlog: ${defaultCtx.storage.dirName}/${defaultCtx.storage.backlogFilename}`);
+  console.log(`  Archive: ${defaultCtx.storage.dirName}/${defaultCtx.storage.archiveFilename}\n`);
+
+  if (openOnStart) openBrowser(url);
+
+  return {
+    port: activePort,
+    url,
+    close,
+  };
+}

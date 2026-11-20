@@ -1,0 +1,133 @@
+# cork
+
+**Local-first Kanban board, CLI, and live web UI built for human–agent collaboration.**
+
+`cork` stores your project's backlog right alongside your code in `.cork/` as human-readable JSONC, ships a zero-dependency local web UI with real-time file sync, and gives coding agents a fast CLI so humans and agents always share one source of truth.
+
+---
+
+## Screenshots
+
+### Board View & Multi-Project Sidebar
+Fluid Kanban columns that expand to a multi-column card grid on smaller boards, collapsible column rails, drag-and-drop reordering for both tasks and columns, clamped long titles (`Show more` / `Show less`), and a collapsible left sidebar to switch across registered projects.
+
+![cork Board View](docs/board-view.png)
+
+### Grouped List View & Detail Side Pane
+High-density grouped rows with inline description previews and a non-blocking right-hand Detail Side Pane (`>= 1040px`) with multiline title editing, live sync, and separated `Delete` / `Complete` actions.
+
+![cork List View](docs/list-view.png)
+
+### Compact Tiles View & Hover Preview (Dark Mode)
+Bird's-eye grid view with priority accents, description/agent indicators, and a floating hover/focus preview card with full task context and quick actions.
+
+![cork Tiles View in Dark Mode](docs/tiles-dark.png)
+
+---
+
+## Key Features
+
+- **Local-first `.cork/` storage:** Active tasks live in `.cork/backlog.jsonc` (with self-documenting CLI hints); completed tasks archive to `.cork/archive.json` so neither humans nor agents burn context on history.
+- **Instant complete-to-archive:** Checking off a task in the UI (or running `cork done <id>`) moves it out of `.cork/backlog.jsonc` immediately with one-click **Undo**, keeping the active backlog lean and token costs low for coding agents even across large task histories.
+- **Three switchable views (`Board` · `List` · `Tiles`):** Press `V` or use the toolbar toggle. Fluid columns automatically fill available space and switch to a responsive card grid when wide; columns can be collapsed or reordered via drag-and-drop.
+- **Single shared server & project switcher:** Running `cork` in additional repositories automatically registers them in `~/.cork/projects.json`, reuses the active local server, and opens the board in the collapsible **Projects** sidebar (`[`). Pass `--standalone` or `--port <n>` when you want an isolated instance.
+- **One-click Agent Setup:** Inject or update tailored `cork` workflow instructions into `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, or a custom markdown file directly from the UI (**Agent setup** button) or via `cork init-agent`.
+- **Live SSE sync & Light/Dark themes:** Edits made by coding agents via the CLI or `.cork/backlog.jsonc` appear instantly in the browser.
+
+---
+
+## Installation
+
+### Run with `npx` or install globally via `npm` (Node.js >= 18)
+
+```bash
+# Run directly in any project directory
+npx cork
+
+# Or install globally
+npm install -g cork
+cork
+```
+
+### Standalone Executables (Linux, macOS, Windows)
+
+Prebuilt single-file executables (`cork-linux-x64`, `cork-macos-arm64`, `cork-windows-x64.exe`) are configured via [`.github/workflows/release.yml`](.github/workflows/release.yml) for tagged releases (`v*`), allowing usage without installing Node.js.
+
+### Build from Source
+
+```bash
+git clone https://github.com/P4ckP4ck/cork.git
+cd cork
+npm install
+npm run build
+
+# Optional: link the `cork` command globally
+npm link
+```
+
+---
+
+## Quick Start
+
+1. Navigate to your repository and start `cork`:
+   ```bash
+   cd your-project
+   cork
+   ```
+   Fresh boards initialize `.cork/backlog.jsonc` with two clean default buckets (**Backlog** and **Bugs**), register the project in `~/.cork/projects.json`, and open the UI in your browser.
+
+2. Add agent instructions so AI coding assistants automatically discover and update the board:
+   - Click **Agent setup** in the web UI header, **or**
+   - Run `cork init-agent` in your project root (auto-detects existing `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, or creates `AGENTS.md`).
+
+---
+
+## CLI Reference
+
+```text
+cork [serve] [--port <n>] [--no-open] [--standalone]
+                                   Start board UI (reuses shared server unless --port or --standalone)
+cork list [--json] [--open] [-c <category>] [-p <low|normal|high>]
+                                   List active tasks
+cork add "<title>" [-c <category>] [-p low|normal|high] [-d "<details>"] [--by agent]
+                                   Add a new task
+cork update <id> [--title ...] [--prio ...] [--cat ...] [--desc ...]
+                                   Update an existing task
+cork done <id> [--keep] [--by agent]
+                                   Mark a task done and archive automatically (--keep stays in backlog)
+cork archive                       Move all done tasks to .cork/archive.json
+cork reopen <id>                   Restore task back to active backlog
+cork rm <id>                       Delete task from backlog or archive
+cork archived [--search "..."] [--json]
+                                   Search/list archived tasks (alias: history)
+cork init-agent [file] [--update]  Add or update cork instructions for coding agents
+```
+
+---
+
+## Keyboard Shortcuts (Web UI)
+
+| Key | Action |
+| --- | --- |
+| `N` / `C` | Quick-add task in first column (supports inline `!high` / `!low`, `Shift+Enter` for full modal) |
+| `/` or `Ctrl+K` | Focus search |
+| `V` | Cycle view (`Board` / `List` / `Tiles`) |
+| `[` | Toggle Projects sidebar |
+| `1` / `2` | Switch `Board` / `Archive` tab |
+| `Ctrl/Cmd+Enter` | Save open modal or Detail Side Pane |
+| `Esc` | Close modal, popover, detail pane, or composer |
+| `?` | Toggle keyboard shortcuts modal |
+
+---
+
+## Storage Layout
+
+- `<project>/.cork/backlog.jsonc` — Active categories and open tasks (safe to commit to git).
+- `<project>/.cork/archive.json` — Completed task history.
+- `~/.cork/projects.json` (or `$CORK_HOME/projects.json`) — Global registry of projects opened with `cork`.
+
+---
+
+## License
+
+[MIT](LICENSE)

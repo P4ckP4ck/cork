@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>cork</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%235e6ad2'/%3E%3Crect x='6' y='7' width='5.5' height='18' rx='1.8' fill='%23fff'/%3E%3Crect x='13.25' y='7' width='5.5' height='12.5' rx='1.8' fill='%23fff' opacity='0.88'/%3E%3Crect x='20.5' y='7' width='5.5' height='15.5' rx='1.8' fill='%23fff' opacity='0.76'/%3E%3C/svg%3E" />
+  <style>
+/* __INLINE_CSS__ */
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-left">
+      <button type="button" class="btn btn-icon" id="sidebar-toggle-btn" title="Toggle projects sidebar ([)" aria-expanded="false" onclick="toggleSidebar()">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="1.6" stroke="currentColor" stroke-width="1.4"/>
+          <path d="M6 2.5v11" stroke="currentColor" stroke-width="1.4"/>
+        </svg>
+      </button>
+      <div class="brand">
+        <span class="logo-mark" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <rect x="2" y="2.5" width="3.2" height="11" rx="1" fill="currentColor"/>
+            <rect x="6.4" y="2.5" width="3.2" height="7.5" rx="1" fill="currentColor" opacity="0.85"/>
+            <rect x="10.8" y="2.5" width="3.2" height="9.5" rx="1" fill="currentColor" opacity="0.7"/>
+          </svg>
+        </span>
+        <span>cork</span>
+      </div>
+      <button type="button" class="project-pill" id="project-name" title="Toggle projects sidebar ([)" onclick="toggleSidebar()">project</button>
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab-btn active" id="tab-board" onclick="switchTab('board')">
+          Board <span class="tab-count" id="board-open-count">0</span>
+        </button>
+        <button type="button" class="tab-btn" id="tab-archive" onclick="switchTab('archive')">Archive</button>
+      </div>
+    </div>
+
+    <div class="header-right">
+      <span class="live-badge" id="live-badge" title="Live file sync via SSE">
+        <span class="live-dot" id="live-dot"></span>
+        <span id="live-label">Live</span>
+      </span>
+      <button type="button" class="btn" id="agent-setup-btn" title="Set up coding agent instructions" onclick="openAgentModal()">
+        <span class="agent-status-dot" id="agent-status-dot"></span>
+        <span>Agent setup</span>
+      </button>
+      <button type="button" class="btn btn-icon" id="shortcuts-btn" title="Keyboard shortcuts (?)" onclick="openShortcutsModal()">
+        <kbd>?</kbd>
+      </button>
+      <button type="button" class="btn btn-icon" id="theme-toggle" title="Toggle theme" onclick="toggleTheme()"></button>
+    </div>
+  </header>
+
+  <div class="app-body">
+    <aside class="project-sidebar" id="project-sidebar" aria-label="Projects">
+      <div class="project-sidebar-inner">
+        <div class="sidebar-head">
+          <span class="sidebar-head-title">Projects</span>
+          <button type="button" class="btn btn-icon" title="Close sidebar ([)" onclick="toggleSidebar()">×</button>
+        </div>
+        <div class="project-list" id="project-list"></div>
+        <div class="sidebar-footer" id="add-project-wrap"></div>
+      </div>
+    </aside>
+
+    <div class="main-shell">
+      <div class="toolbar" id="board-controls">
+        <div class="toolbar-left">
+          <div class="search-wrap" id="search-wrap">
+            <span class="search-icon" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.6"/>
+                <path d="M10.7 10.7L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              </svg>
+            </span>
+            <input type="text" id="filter-search" placeholder="Search tasks..." oninput="onSearchInput()" />
+            <kbd class="search-kbd">/</kbd>
+            <button type="button" class="search-clear" id="search-clear" title="Clear search" onclick="clearSearch()">×</button>
+          </div>
+
+          <div class="pill-group" role="group" aria-label="Priority filter">
+            <button type="button" class="pill-btn active" data-prio="all" onclick="setPrioFilter('all')">All</button>
+            <button type="button" class="pill-btn" data-prio="high" onclick="setPrioFilter('high')">High</button>
+            <button type="button" class="pill-btn" data-prio="normal" onclick="setPrioFilter('normal')">Normal</button>
+            <button type="button" class="pill-btn" data-prio="low" onclick="setPrioFilter('low')">Low</button>
+          </div>
+
+          <div class="pill-group" role="group" aria-label="Actor filter">
+            <button type="button" class="pill-btn active" data-actor="all" onclick="setActorFilter('all')">All</button>
+            <button type="button" class="pill-btn" data-actor="human" onclick="setActorFilter('human')">Human</button>
+            <button type="button" class="pill-btn" data-actor="agent" onclick="setActorFilter('agent')">Agent</button>
+          </div>
+        </div>
+
+        <div class="toolbar-right">
+          <div class="pill-group" id="view-switcher" role="group" aria-label="View mode">
+            <button type="button" class="pill-btn view-pill-btn active" data-view="board" title="Kanban Board (V)" onclick="setView('board')">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="2.5" width="3.3" height="11" rx="0.9" stroke="currentColor" stroke-width="1.4"/>
+                <rect x="6.4" y="2.5" width="3.3" height="7.5" rx="0.9" stroke="currentColor" stroke-width="1.4"/>
+                <rect x="10.7" y="2.5" width="3.3" height="9.5" rx="0.9" stroke="currentColor" stroke-width="1.4"/>
+              </svg>
+              <span>Board</span>
+            </button>
+            <button type="button" class="pill-btn view-pill-btn" data-view="list" title="Grouped List (V)" onclick="setView('list')">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+              <span>List</span>
+            </button>
+            <button type="button" class="pill-btn view-pill-btn" data-view="tiles" title="Compact Tiles (V)" onclick="setView('tiles')">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="2.5" width="5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.4"/>
+                <rect x="9" y="2.5" width="5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.4"/>
+                <rect x="2" y="9" width="5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.4"/>
+                <rect x="9" y="9" width="5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.4"/>
+              </svg>
+              <span>Tiles</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="workspace-shell" id="workspace-shell">
+        <main id="board-view" class="view-board"></main>
+        <aside class="detail-pane" id="detail-pane" aria-label="Task details">
+          <div class="detail-pane-head">
+            <div class="detail-pane-head-left">
+              <h2>Task details</h2>
+              <button type="button" class="id-chip" id="dp-id-chip" title="Copy task ID" onclick="copyTaskId(selectedTaskId)"></button>
+            </div>
+            <div style="display:flex; align-items:center; gap:4px;">
+              <button type="button" class="btn btn-icon" title="Open in modal" onclick="openModalFromDetailPane()">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                  <path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <button type="button" class="btn btn-icon" title="Close (Esc)" onclick="closeDetailPane()">×</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="dp-title">Title</label>
+            <textarea id="dp-title" rows="2" class="title-textarea" placeholder="What needs to be done?"
+                      onkeydown="onTitleTextareaKeydown(event)"
+                      oninput="onTitleTextareaInput(this, true)"></textarea>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="dp-category">Category</label>
+              <select id="dp-category" onchange="markDetailPaneDirty()"></select>
+            </div>
+            <div class="field">
+              <label>Priority</label>
+              <div class="seg-group" id="dp-prio-group">
+                <button type="button" class="seg-btn" data-dp-prio="low" onclick="setDetailPanePriority('low')">Low</button>
+                <button type="button" class="seg-btn active-normal" data-dp-prio="normal" onclick="setDetailPanePriority('normal')">Normal</button>
+                <button type="button" class="seg-btn" data-dp-prio="high" onclick="setDetailPanePriority('high')">High</button>
+              </div>
+            </div>
+          </div>
+          <div class="field" style="flex:1; min-height:110px;">
+            <label for="dp-desc">Description / Agent context</label>
+            <textarea id="dp-desc" rows="7" style="flex:1; resize:vertical;" placeholder="File paths, reproduction steps, acceptance criteria..." oninput="markDetailPaneDirty()"></textarea>
+          </div>
+          <div class="modal-meta" id="dp-meta"></div>
+          <div class="detail-pane-actions">
+            <div class="modal-actions-group">
+              <button type="button" class="btn btn-danger" id="dp-delete-btn" title="Permanently delete task (does not archive)" onclick="handleDetailPaneDelete()">Delete</button>
+              <button type="button" class="btn" id="dp-complete-btn" title="Mark done &amp; move to Archive" onclick="completeFromDetailPane()">Complete</button>
+            </div>
+            <button type="button" class="btn btn-primary" onclick="saveDetailPane()">Save <kbd style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.28);color:#fff;">Ctrl+↵</kbd></button>
+          </div>
+        </aside>
+      </div>
+
+      <section id="archive-view">
+        <div class="archive-header">
+          <div class="archive-title-row">
+            <h2>Archived Tasks</h2>
+            <code id="archive-file-label">.cork/archive.json</code>
+            <span class="tab-count" id="archive-count">0</span>
+          </div>
+          <input type="search" id="archive-search" placeholder="Search archive..." oninput="renderArchive()" style="width: 240px;" />
+        </div>
+        <div class="archive-table-wrap">
+          <table class="archive-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Title</th>
+                <th>Category</th>
+                <th>Priority</th>
+                <th>Completed by</th>
+                <th>Date</th>
+                <th style="text-align:right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="archive-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Task Modal -->
+  <div class="modal-backdrop" id="task-modal" onclick="if(event.target===this) closeModal()">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading">
+      <div class="modal-head">
+        <h2 id="modal-heading">Edit task</h2>
+        <button type="button" class="btn btn-icon" title="Close (Esc)" onclick="closeModal()">×</button>
+      </div>
+      <input type="hidden" id="edit-id" />
+      <div class="field">
+        <label for="edit-title">Title</label>
+        <textarea id="edit-title" rows="2" class="title-textarea" placeholder="What needs to be done?"
+                  onkeydown="onTitleTextareaKeydown(event)"
+                  oninput="onTitleTextareaInput(this, false)"></textarea>
+      </div>
+      <div class="row-2">
+        <div class="field">
+          <label for="edit-category">Category</label>
+          <select id="edit-category"></select>
+        </div>
+        <div class="field">
+          <label>Priority</label>
+          <div class="seg-group" id="modal-prio-group">
+            <button type="button" class="seg-btn" data-prio="low" onclick="setModalPriority('low')">Low</button>
+            <button type="button" class="seg-btn active-normal" data-prio="normal" onclick="setModalPriority('normal')">Normal</button>
+            <button type="button" class="seg-btn" data-prio="high" onclick="setModalPriority('high')">High</button>
+          </div>
+        </div>
+      </div>
+      <div class="field">
+        <label for="edit-desc">Description / Agent context</label>
+        <textarea id="edit-desc" rows="4" placeholder="File paths, reproduction steps, acceptance criteria..."></textarea>
+      </div>
+      <div class="modal-meta" id="modal-meta" style="display:none;"></div>
+      <div class="modal-actions">
+        <div class="modal-actions-group">
+          <button type="button" class="btn btn-danger" id="modal-delete-btn" title="Permanently delete task (does not archive)" onclick="handleModalDelete()">Delete</button>
+          <button type="button" class="btn" id="modal-complete-btn" title="Mark done &amp; move to Archive" onclick="completeFromModal()">Complete</button>
+        </div>
+        <div class="modal-actions-group">
+          <button type="button" class="btn" onclick="closeModal()">Cancel <kbd>Esc</kbd></button>
+          <button type="button" class="btn btn-primary" onclick="saveTaskModal()">Save <kbd style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.28);color:#fff;">Ctrl+↵</kbd></button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Agent Setup Modal -->
+  <div class="modal-backdrop" id="agent-modal" onclick="if(event.target===this) closeAgentModal()">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="agent-modal-heading">
+      <div class="modal-head">
+        <h2 id="agent-modal-heading">Agent instructions setup</h2>
+        <button type="button" class="btn btn-icon" title="Close (Esc)" onclick="closeAgentModal()">×</button>
+      </div>
+      <div class="agent-project-path" id="agent-project-dir"></div>
+      <div class="field">
+        <label>Target instruction files</label>
+        <div class="agent-target-list" id="agent-targets-list"></div>
+      </div>
+      <div class="field">
+        <label for="agent-custom-path">Custom relative path (optional)</label>
+        <input type="text" id="agent-custom-path" placeholder="e.g. docs/AI_GUIDE.md" />
+      </div>
+      <label class="agent-checkbox-row">
+        <input type="checkbox" id="agent-update-existing" />
+        <span>Update existing cork sections</span>
+      </label>
+      <details class="agent-snippet-details">
+        <summary class="agent-snippet-summary">
+          <span>Preview snippet</span>
+          <button type="button" class="btn" style="padding:2px 8px;font-size:11px;" onclick="event.preventDefault(); event.stopPropagation(); copyAgentSnippet()">Copy snippet</button>
+        </summary>
+        <pre class="agent-snippet-pre" id="agent-snippet-preview"></pre>
+      </details>
+      <div class="modal-actions">
+        <div></div>
+        <div class="modal-actions-group">
+          <button type="button" class="btn" onclick="closeAgentModal()">Cancel <kbd>Esc</kbd></button>
+          <button type="button" class="btn btn-primary" id="agent-inject-btn" onclick="submitAgentInstructions()">Inject instructions</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shortcuts Modal -->
+  <div class="modal-backdrop" id="shortcuts-modal" onclick="if(event.target===this) closeShortcutsModal()">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-heading" style="max-width:440px;">
+      <div class="modal-head">
+        <h2 id="shortcuts-heading">Keyboard shortcuts</h2>
+        <button type="button" class="btn btn-icon" title="Close (Esc)" onclick="closeShortcutsModal()">×</button>
+      </div>
+      <div class="shortcut-list">
+        <div class="shortcut-row">
+          <span>Quick-add task in first column</span>
+          <span class="shortcut-keys"><kbd>N</kbd> or <kbd>C</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Focus search</span>
+          <span class="shortcut-keys"><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Switch Board / Archive tab</span>
+          <span class="shortcut-keys"><kbd>1</kbd> / <kbd>2</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Cycle view (Board / List / Tiles)</span>
+          <span class="shortcut-keys"><kbd>V</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Toggle projects sidebar</span>
+          <span class="shortcut-keys"><kbd>[</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Save open task modal</span>
+          <span class="shortcut-keys"><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Enter</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Open full modal from quick-add</span>
+          <span class="shortcut-keys"><kbd>Shift</kbd>+<kbd>Enter</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Close modal or composer</span>
+          <span class="shortcut-keys"><kbd>Esc</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Toggle shortcuts reference</span>
+          <span class="shortcut-keys"><kbd>?</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Inline priority in quick-add</span>
+          <span class="shortcut-keys"><code>!high</code> <code>!low</code></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tile-popover" id="tile-popover" role="tooltip" aria-hidden="true"></div>
+  <div class="toast-container" id="toast-container"></div>
+
+  <script>
+/* __INLINE_JS__ */
+  </script>
+</body>
+</html>
