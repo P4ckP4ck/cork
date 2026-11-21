@@ -304,7 +304,7 @@ function createUiHarness({ initialSearch = '', fetchHandler }) {
 
 describe('cork core test suite', () => {
   before(async () => {
-    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cork-test-'));
+    tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cork-test-'));
     tempCorkHome = path.join(tempRoot, 'cork-home');
     fs.mkdirSync(tempCorkHome, { recursive: true });
 
@@ -575,6 +575,13 @@ describe('cork core test suite', () => {
       registerProject(regProjectA.toUpperCase());
     } else {
       registerProject(regProjectA + path.sep);
+      const regProjectASymlink = path.join(tempRoot, 't103-reg-a-link');
+      fs.symlinkSync(regProjectA, regProjectASymlink);
+      try {
+        registerProject(regProjectASymlink);
+      } finally {
+        fs.unlinkSync(regProjectASymlink);
+      }
     }
     registerProject(regProjectNoBoard);
     registerProject(regProjectMissing);

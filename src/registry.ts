@@ -34,15 +34,31 @@ function isExistingDirectory(dirPath: string): boolean {
   }
 }
 
+function resolveRealPathIfPossible(resolved: string): string {
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent && parent !== resolved) {
+      try {
+        return path.join(fs.realpathSync(parent), path.basename(resolved));
+      } catch {
+        // Fall back to resolved path when neither target nor parent exists
+      }
+    }
+    return resolved;
+  }
+}
+
 /**
- * Normalize a project path using path.resolve.
+ * Normalize a project path using path.resolve (and realpath on POSIX).
  */
 export function normalizeProjectPath(dirPath: string): string {
   const resolved = path.resolve(dirPath);
   if (process.platform === 'win32') {
     return resolved.replace(/^[a-z]:/, (drive) => drive.toUpperCase());
   }
-  return resolved;
+  return resolveRealPathIfPossible(resolved);
 }
 
 /**

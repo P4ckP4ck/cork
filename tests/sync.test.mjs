@@ -247,7 +247,7 @@ async function startMockGitHubApi() {
 
 describe('cork mobile PWA & sync test suite', () => {
   before(async () => {
-    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cork-sync-test-'));
+    tempRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cork-sync-test-'));
     tempCorkHome = path.join(tempRoot, 'cork-home');
     fs.mkdirSync(tempCorkHome, { recursive: true });
 
@@ -1100,7 +1100,11 @@ describe('cork mobile PWA & sync test suite', () => {
 
     let srvHandle = null;
     try {
-      srvHandle = await startServer(storage, { port: 0, shouldOpen: false });
+      srvHandle = await startServer(storage, {
+        port: 0,
+        shouldOpen: false,
+        registerAsSharedServer: false,
+      });
 
       // /mobile redirect + Mobile PWA preview
       const redirRes = await fetch(`${srvHandle.url}/mobile`, { redirect: 'manual' });
