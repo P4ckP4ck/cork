@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#5e6ad2" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="cork" />
+  <title>cork · Mobile</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <style>
+/* __INLINE_MOBILE_CSS__ */
+  </style>
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <header id="app-header" class="app-header"></header>
+    <main id="app-main" class="app-main"></main>
+  </div>
+
+  <button type="button" id="fab-add" class="fab hidden" aria-label="Quick add task" title="Quick add task">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+    </svg>
+  </button>
+
+  <div id="sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true">
+    <div id="sheet-panel" class="sheet-panel" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <div id="toast-wrap" class="toast-wrap" aria-live="polite"></div>
+
+  <script>
+/* __INLINE_MOBILE_JS__ */
+  </script>
+</body>
+</html>

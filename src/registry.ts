@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -75,7 +76,7 @@ export function readRegistry(): ProjectRegistry {
           )
           .map((p) => {
             const normalized = normalizeProjectPath(p.path);
-            return {
+            const entry: RegisteredProject = {
               path: normalized,
               name:
                 typeof p.name === 'string' && p.name.trim()
@@ -86,6 +87,10 @@ export function readRegistry(): ProjectRegistry {
                   ? p.lastOpenedAt
                   : new Date(0).toISOString(),
             };
+            if (typeof p.projectId === 'string' && p.projectId.trim()) {
+              entry.projectId = p.projectId.trim();
+            }
+            return entry;
           })
       : [];
     return { version: 1, projects };
@@ -108,13 +113,16 @@ export function registerProject(dirPath: string): RegisteredProject {
   }
 
   const registry = readRegistry();
+  const existingIdx = registry.projects.findIndex((p) => isSameProjectPath(p.path, normalized));
+  const existingProjectId =
+    existingIdx !== -1 ? registry.projects[existingIdx].projectId : undefined;
   const entry: RegisteredProject = {
     path: normalized,
     name: path.basename(normalized) || normalized,
     lastOpenedAt: new Date().toISOString(),
+    ...(existingProjectId ? { projectId: existingProjectId } : {}),
   };
 
-  const existingIdx = registry.projects.findIndex((p) => isSameProjectPath(p.path, normalized));
   if (existingIdx !== -1) {
     registry.projects[existingIdx] = entry;
   } else {
@@ -182,8 +190,164 @@ export function listProjectsWithStats(): ProjectSummary[] {
       hasBoard,
       openCount,
       unansweredQuestionCount,
+      ...(p.projectId ? { projectId: p.projectId } : {}),
     };
   });
+}
+
+function slugifyIdPart(raw: string, maxLen = 120): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/[^a-z0-9]+$/, '');
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+  return cleaned.slice(0, maxLen).replace(/[^a-z0-9]+$/, '') || cleaned.slice(0, maxLen);
+}
+
+function readGitOriginUrl(projectPath: string): string | null {
+  try {
+    const dotGitPath = path.join(projectPath, '.git');
+    if (!fs.existsSync(dotGitPath)) return null;
+
+    let gitConfigPath: string | null = null;
+    const stat = fs.statSync(dotGitPath);
+    if (stat.isDirectory()) {
+      gitConfigPath = path.join(dotGitPath, 'config');
+    } else if (stat.isFile()) {
+      const content = fs.readFileSync(dotGitPath, 'utf-8');
+      const match = content.match(/^gitdir:\s*(.+)$/im);
+      if (match && match[1]) {
+        const gitDir = path.resolve(projectPath, match[1].trim());
+        gitConfigPath = path.join(gitDir, 'config');
+      }
+    }
+
+    if (!gitConfigPath || !fs.existsSync(gitConfigPath)) return null;
+    const configText = fs.readFileSync(gitConfigPath, 'utf-8');
+    const lines = configText.split(/\r?\n/);
+    let inOriginSection = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+      if (trimmed.startsWith('[')) {
+        inOriginSection = /^\[remote\s+"origin"\]$/i.test(trimmed);
+        continue;
+      }
+      if (inOriginSection) {
+        const urlMatch = trimmed.match(/^url\s*=\s*(.+)$/i);
+        if (urlMatch && urlMatch[1]) {
+          return urlMatch[1].trim();
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeGitRemoteSlug(remoteUrl: string): string {
+  let repoPath = '';
+  const trimmed = remoteUrl.trim();
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      repoPath = new URL(trimmed).pathname;
+    } catch {
+      repoPath = trimmed.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+/, '');
+    }
+  } else {
+    const scpMatch = trimmed.match(/^(?:[^@/\s]+@)?[^:/\s]+:(.+)$/);
+    repoPath = scpMatch ? scpMatch[1] : trimmed;
+  }
+
+  repoPath = repoPath.replace(/\/+$/, '').replace(/\.git$/i, '').replace(/^\/+/, '');
+  return slugifyIdPart(repoPath, 120);
+}
+
+/**
+ * Derive a deterministic, URL-safe projectId from git origin remote or path fallback.
+ */
+export function deriveProjectId(projectPath: string, existingIds?: Iterable<string>): string {
+  const normalized = normalizeProjectPath(projectPath);
+  const hashInput = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  const pathDigest = crypto.createHash('sha256').update(hashInput).digest('hex');
+
+  const originUrl = readGitOriginUrl(normalized);
+  let baseSlug = originUrl ? normalizeGitRemoteSlug(originUrl) : '';
+
+  if (!baseSlug) {
+    const basePart = slugifyIdPart(path.basename(normalized) || 'project', 64) || 'project';
+    baseSlug = `${basePart}-${pathDigest.slice(0, 6)}`;
+  }
+
+  const taken = new Set(Array.from(existingIds ?? [], (id) => id.trim().toLowerCase()).filter(Boolean));
+  if (!taken.has(baseSlug.toLowerCase())) {
+    return baseSlug;
+  }
+
+  const shortSuffix = pathDigest.slice(0, 4);
+  const candidate = `${baseSlug.slice(0, 122).replace(/[^a-z0-9]+$/, '') || baseSlug.slice(0, 122)}-${shortSuffix}`;
+  if (!taken.has(candidate.toLowerCase())) {
+    return candidate;
+  }
+
+  let counter = 2;
+  while (true) {
+    const extra = crypto.createHash('sha256').update(`${hashInput}:${counter}`).digest('hex').slice(0, 4);
+    const nextCandidate = `${baseSlug.slice(0, 122).replace(/[^a-z0-9]+$/, '') || baseSlug.slice(0, 122)}-${extra}`;
+    if (!taken.has(nextCandidate.toLowerCase())) {
+      return nextCandidate;
+    }
+    counter++;
+  }
+}
+
+/**
+ * Ensure the project is registered and assigned a persistent projectId in projects.json.
+ */
+export function ensureProjectId(dirPath: string): { project: RegisteredProject; projectId: string } {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) {
+    throw new Error('Project path is required');
+  }
+  const normalized = normalizeProjectPath(dirPath.trim());
+  if (!isExistingDirectory(normalized)) {
+    throw new Error(`Directory does not exist: ${normalized}`);
+  }
+
+  const registry = readRegistry();
+  const existingIdx = registry.projects.findIndex((p) => isSameProjectPath(p.path, normalized));
+  if (existingIdx !== -1 && registry.projects[existingIdx].projectId) {
+    const existing = registry.projects[existingIdx];
+    return { project: existing, projectId: existing.projectId! };
+  }
+
+  const otherIds = registry.projects
+    .filter((_, idx) => idx !== existingIdx)
+    .map((p) => p.projectId)
+    .filter((id): id is string => Boolean(id));
+
+  const projectId = deriveProjectId(normalized, otherIds);
+  const entry: RegisteredProject =
+    existingIdx !== -1
+      ? { ...registry.projects[existingIdx], projectId }
+      : {
+          path: normalized,
+          name: path.basename(normalized) || normalized,
+          lastOpenedAt: new Date().toISOString(),
+          projectId,
+        };
+
+  if (existingIdx !== -1) {
+    registry.projects[existingIdx] = entry;
+  } else {
+    registry.projects.unshift(entry);
+  }
+
+  writeJsonAtomic(getProjectsFilePath(), registry);
+  return { project: entry, projectId };
 }
 
 /**

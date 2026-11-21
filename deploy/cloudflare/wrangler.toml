@@ -1,0 +1,8 @@
+name = "cork-relay"
+main = "worker.ts"
+compatibility_date = "2024-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cork-relay"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
