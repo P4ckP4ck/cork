@@ -179,11 +179,31 @@ async function build() {
     throw new Error(`Missing ${mobileJsMarker} placeholder in src/mobile/index.html`);
   }
 
+  const jsQrBundle = await esbuild.build({
+    stdin: {
+      contents: "import jsQR from 'jsqr'; export default jsQR;",
+      resolveDir: rootDir,
+      loader: 'js',
+    },
+    bundle: true,
+    minify: true,
+    write: false,
+    format: 'iife',
+    globalName: '__corkJsQrMod',
+    platform: 'browser',
+  });
+  const jsQrSnippet =
+    jsQrBundle.outputFiles[0].text +
+    '\nvar jsQR = typeof __corkJsQrMod === "function" ? __corkJsQrMod : (__corkJsQrMod && (__corkJsQrMod.default || __corkJsQrMod));\n';
+
   const mobileCss = readParts(['src/mobile/styles/mobile.css']);
-  const mobileJs = readParts([
-    'src/mobile/scripts/sync.js',
-    'src/mobile/scripts/app.js',
-  ]);
+  const mobileJs =
+    jsQrSnippet +
+    '\n' +
+    readParts([
+      'src/mobile/scripts/sync.js',
+      'src/mobile/scripts/app.js',
+    ]);
   const mobileSw = fs.readFileSync(path.join(rootDir, 'src/mobile/sw.js'), 'utf-8');
 
   try {

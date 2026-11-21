@@ -58,6 +58,71 @@ function extractPairingFromHash(hash) {
   return null;
 }
 
+function parseScannedPairingUrl(rawText) {
+  if (typeof rawText !== 'string') return null;
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('#')) {
+    return extractPairingFromHash(trimmed);
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  const fromHash = extractPairingFromHash(parsed.hash);
+  if (fromHash) {
+    if (
+      fromHash.provider === 'relay' &&
+      !fromHash.relayUrl &&
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+    ) {
+      const basePath = (parsed.pathname || '').replace(/\/(index\.html)?$/i, '').replace(/\/+$/, '');
+      fromHash.relayUrl = normalizeRelayUrlInput(parsed.origin + basePath);
+    }
+    return fromHash;
+  }
+
+  const params = parsed.searchParams;
+  const ghToken = params.get('pair-gh') || (params.get('gist') ? params.get('token') : null);
+  const gistId = params.get('gist');
+  if (ghToken && ghToken.trim() && gistId && gistId.trim()) {
+    const apiBase = params.get('api');
+    return {
+      provider: 'github-gist',
+      token: ghToken.trim(),
+      gistId: gistId.trim(),
+      apiBaseUrl: apiBase && apiBase.trim() ? normalizeRelayUrlInput(apiBase) : '',
+      relayUrl: '',
+    };
+  }
+
+  const relayToken = params.get('pair') || params.get('token');
+  if (relayToken && relayToken.trim()) {
+    const urlParam = params.get('url');
+    let fallbackOrigin = '';
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const basePath = (parsed.pathname || '').replace(/\/(index\.html)?$/i, '').replace(/\/+$/, '');
+      fallbackOrigin = normalizeRelayUrlInput(parsed.origin + basePath);
+    }
+    const resolvedUrl =
+      urlParam && urlParam.trim() ? normalizeRelayUrlInput(urlParam) : fallbackOrigin;
+    return {
+      provider: 'relay',
+      token: relayToken.trim(),
+      relayUrl: resolvedUrl,
+      gistId: '',
+      apiBaseUrl: '',
+    };
+  }
+
+  return null;
+}
+
 function parseQuickPriority(rawTitle, fallbackPriority) {
   let priority =
     fallbackPriority === 'high' || fallbackPriority === 'low' || fallbackPriority === 'normal'

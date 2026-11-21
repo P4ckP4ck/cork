@@ -772,6 +772,61 @@ html, body {
   box-shadow: var(--shadow-sm);
 }
 
+.pairing-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.pairing-divider::before,
+.pairing-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.qr-scanner-box {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  max-height: 340px;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #0d0f14;
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.qr-scanner-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.qr-scanner-reticle {
+  position: absolute;
+  width: 66%;
+  height: 66%;
+  border: 2.5px solid rgba(255, 255, 255, 0.85);
+  border-radius: 16px;
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.36);
+  pointer-events: none;
+}
+
+.qr-scanner-status {
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
 /* Empty State & Pairing Gate */
 .empty-state {
   padding: 44px 24px;

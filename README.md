@@ -122,13 +122,16 @@ cork push [--all] [--json]         Alias for cork sync --push-only
 
 ---
 
-## Mobile PWA & Sync
+## Mobile App (Android APK & PWA) & Sync
 
 Browse all registered projects, add tasks, and **answer agent questions** on your phone even when your workstation is powered off. Your local `.cork/backlog.jsonc` stays the single source of truth; the sync backend only mirrors board snapshots and queues atomic mobile operations (`ADD_TASK`, `UPDATE_TASK`, `COMPLETE_TASK`, `DELETE_TASK`) until your computer pulls and acknowledges them.
 
-Click **Mobile sync** in the desktop web UI header (or run `cork sync wizard`) for a step-by-step guided setup with exact links, local QR code generation, and Android/iOS Home Screen install instructions.
+- **Android APK (`cork-android.apk`):** Built automatically by [`.github/workflows/android-apk.yml`](.github/workflows/android-apk.yml) and attached to GitHub Releases via [`.github/workflows/release.yml`](.github/workflows/release.yml). Includes a built-in **Scan QR Code** camera scanner (no GitHub Pages required — see [`mobile-app/README.md`](mobile-app/README.md)).
+- **PWA (Android Chrome & iOS Safari):** Scan the pairing QR code with your phone camera, open in Chrome/Safari, and tap **Install App** / **Add to Home Screen**.
 
-### Option 1: GitHub Gist + GitHub Pages (Recommended — Zero Server)
+Click **Mobile sync** in the desktop web UI header (or run `cork sync wizard`) for a step-by-step guided setup with exact links, local QR code generation, and Android/iOS install instructions.
+
+### Option 1: GitHub Gist + Android APK / GitHub Pages (Recommended — Zero Server)
 
 Works on Android and iOS with no server to run and works even when your computer is turned off:
 
@@ -140,7 +143,7 @@ Works on Android and iOS with no server to run and works even when your computer
    cork sync --all
    ```
 
-3. Scan the printed QR code on your phone to pair in one tap, then install it to your Home Screen (**Install App** on Android Chrome, or **Share → Add to Home Screen** on iOS Safari).
+3. Scan the printed QR code using the **Scan QR Code** button inside the Android app (`cork-android.apk`), or scan with your phone camera to install the PWA (**Install App** on Android Chrome / **Share → Add to Home Screen** on iOS Safari).
 
 ### Option 2: Built-in Self-Hosted Relay + Tailscale (Private & Direct)
 

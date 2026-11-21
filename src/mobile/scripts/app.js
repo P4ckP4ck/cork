@@ -21,6 +21,7 @@
   let deferredInstallPrompt = null;
   let installBannerDismissed = false;
   const retractedOpIds = new Set();
+  let qrScanSession = null;
 
   function esc(str) {
     return String(str == null ? '' : str)
@@ -50,7 +51,17 @@
     }
   }
 
+  function isNativeApp() {
+    return Boolean(
+      typeof window !== 'undefined' &&
+        window.Capacitor &&
+        typeof window.Capacitor.isNativePlatform === 'function' &&
+        window.Capacitor.isNativePlatform()
+    );
+  }
+
   function isStandalonePwa() {
+    if (isNativeApp()) return true;
     if (typeof window === 'undefined') return false;
     if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) {
       return true;
@@ -466,10 +477,19 @@
 
   function renderPairingGate(main) {
     const isGh = pairingTab === 'github-gist';
+    const qrIcon =
+      '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
+      '<rect x="3" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/>' +
+      '<rect x="14" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/>' +
+      '<rect x="3" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/>' +
+      '<path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2M20 14v2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>' +
+      '</svg>';
     main.innerHTML =
       '<div class="pairing-card">' +
       '  <h1>Connect cork mobile</h1>' +
-      '  <p>Scan the QR code in cork on your computer for 1-tap setup, or connect manually below.</p>' +
+      '  <p>Scan the QR code shown in cork on your computer for 1-tap setup, or connect manually below.</p>' +
+      '  <button type="button" class="btn btn-primary btn-full" data-action="open-qr-scan">' + qrIcon + '<span>Scan QR Code</span></button>' +
+      '  <div class="pairing-divider">or connect manually</div>' +
       '  <div class="pairing-tabs" role="tablist">' +
       '    <button type="button" class="pairing-tab' + (isGh ? ' active' : '') + '" data-action="pair-tab" data-tab="github-gist">GitHub Gist</button>' +
       '    <button type="button" class="pairing-tab' + (!isGh ? ' active' : '') + '" data-action="pair-tab" data-tab="relay">Self-Hosted Relay</button>' +
@@ -701,6 +721,214 @@
         // ignore smooth scroll options unsupported
       }
     }
+  }
+
+  function stopQrScanner() {
+    if (!qrScanSession) return;
+    qrScanSession.active = false;
+    if (qrScanSession.rafId) {
+      cancelAnimationFrame(qrScanSession.rafId);
+    }
+    if (qrScanSession.stream && typeof qrScanSession.stream.getTracks === 'function') {
+      for (const track of qrScanSession.stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore track cleanup errors
+        }
+      }
+    }
+    qrScanSession = null;
+  }
+
+  function closeSheet() {
+    stopQrScanner();
+    activeSheet = null;
+    renderSheet();
+  }
+
+  async function applyPairingCandidate(pairInfo) {
+    const candidate = {
+      provider: pairInfo.provider,
+      relayUrl: pairInfo.relayUrl || '',
+      token: pairInfo.token,
+      gistId: pairInfo.gistId || '',
+      apiBaseUrl: pairInfo.apiBaseUrl || '',
+    };
+    try {
+      const client = getClient(candidate);
+      const freshState = await client.fetchState();
+      config = store.saveConfig(candidate);
+      cachedState = freshState;
+      store.saveCachedState(freshState);
+      isOnline = true;
+      pairingError = '';
+      closeSheet();
+      renderAll();
+      showToast('Paired successfully!', null, null, 2500);
+      if (store.getOutbox().length > 0) {
+        await flushOutboxAndSync(true);
+      }
+      return true;
+    } catch (err) {
+      pairingTab = pairInfo.provider === 'github-gist' ? 'github-gist' : 'relay';
+      pairingDraft = {
+        url: pairInfo.relayUrl || '',
+        token: pairInfo.token || '',
+        gistId: pairInfo.gistId || '',
+      };
+      const msg =
+        err && err.status === 401
+          ? 'Pairing token was rejected (401 Unauthorized). Please generate a fresh QR link.'
+          : 'Could not verify pairing: ' + (err && err.message ? err.message : 'Network error');
+      pairingError = msg;
+      if (activeSheet && activeSheet.kind === 'qr-scan') {
+        activeSheet.error = msg;
+        renderSheet();
+      } else {
+        renderAll();
+      }
+      return false;
+    }
+  }
+
+  function setQrStatusText(msg) {
+    if (activeSheet && activeSheet.kind === 'qr-scan') {
+      activeSheet.statusText = msg;
+    }
+    const el = document.getElementById('qr-scan-status');
+    if (el) el.textContent = msg;
+  }
+
+  async function startQrCamera() {
+    stopQrScanner();
+    if (!activeSheet || activeSheet.kind !== 'qr-scan') return;
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      activeSheet.error = 'Camera access is not supported in this browser/context.';
+      renderSheet();
+      return;
+    }
+
+    const session = { stream: null, rafId: 0, active: true };
+    qrScanSession = session;
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      if (!session.active || qrScanSession !== session) {
+        for (const t of stream.getTracks()) t.stop();
+        return;
+      }
+      session.stream = stream;
+
+      const video = document.getElementById('qr-video');
+      if (!video) {
+        stopQrScanner();
+        return;
+      }
+      video.srcObject = stream;
+      video.setAttribute('playsinline', 'true');
+      video.muted = true;
+      await video.play();
+      setQrStatusText('Point your camera at the QR code in cork on your PC.');
+
+      let detector = null;
+      if (typeof window !== 'undefined' && typeof window.BarcodeDetector === 'function') {
+        try {
+          detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+        } catch {
+          detector = null;
+        }
+      }
+
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      let lastScanMs = 0;
+
+      const tick = async (now) => {
+        if (!session.active || qrScanSession !== session) return;
+        if (video.readyState >= 2 && video.videoWidth > 0 && now - lastScanMs >= 130) {
+          lastScanMs = now;
+          let decoded = '';
+
+          if (detector) {
+            try {
+              const codes = await detector.detect(video);
+              if (codes && codes.length > 0 && codes[0].rawValue) {
+                decoded = codes[0].rawValue;
+              }
+            } catch {
+              detector = null;
+            }
+          }
+
+          if (!decoded && ctx && typeof jsQR === 'function') {
+            const maxW = 640;
+            const scale = video.videoWidth > maxW ? maxW / video.videoWidth : 1;
+            const w = Math.max(1, Math.floor(video.videoWidth * scale));
+            const h = Math.max(1, Math.floor(video.videoHeight * scale));
+            if (canvas.width !== w || canvas.height !== h) {
+              canvas.width = w;
+              canvas.height = h;
+            }
+            ctx.drawImage(video, 0, 0, w, h);
+            const img = ctx.getImageData(0, 0, w, h);
+            const code = jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' });
+            if (code && code.data) {
+              decoded = code.data;
+            }
+          }
+
+          if (decoded) {
+            const pairInfo = parseScannedPairingUrl(decoded);
+            if (pairInfo) {
+              stopQrScanner();
+              setQrStatusText('QR code detected — connecting...');
+              await applyPairingCandidate(pairInfo);
+              return;
+            }
+            setQrStatusText('QR code found, but it is not a cork pairing link.');
+          }
+        }
+
+        if (session.active && qrScanSession === session) {
+          session.rafId = requestAnimationFrame((ts) => {
+            void tick(ts);
+          });
+        }
+      };
+
+      session.rafId = requestAnimationFrame((ts) => {
+        void tick(ts);
+      });
+    } catch (err) {
+      stopQrScanner();
+      if (activeSheet && activeSheet.kind === 'qr-scan') {
+        activeSheet.error =
+          err && err.name === 'NotAllowedError'
+            ? 'Camera permission was denied. Allow camera access and tap Retry.'
+            : 'Could not start camera: ' + (err && err.message ? err.message : 'Camera error');
+        renderSheet();
+      }
+    }
+  }
+
+  function openQrScanner() {
+    stopQrScanner();
+    activeSheet = {
+      kind: 'qr-scan',
+      error: '',
+      statusText: 'Starting camera...',
+    };
+    renderSheet();
+    void startQrCamera();
   }
 
   function renderMain() {
@@ -991,10 +1219,37 @@
         '  <button type="button" class="btn" data-action="copy-pair-url">Copy Pair Link</button>' +
         '</div>' +
         '<div class="sheet-actions">' +
+        '  <button type="button" class="btn btn-full" data-action="open-qr-scan">Scan New QR Code</button>' +
+        '</div>' +
+        '<div class="sheet-actions">' +
         '  <button type="button" class="btn btn-danger btn-full" data-action="disconnect-relay">' +
         (activeSheet.confirmDisconnect ? 'Tap again to disconnect' : 'Disconnect') +
         '  </button>' +
         '</div>';
+      return;
+    }
+
+    if (activeSheet.kind === 'qr-scan') {
+      panel.innerHTML =
+        '<div class="sheet-handle"></div>' +
+        '<div class="sheet-header">' +
+        '  <div class="sheet-title">Scan Pairing QR Code</div>' +
+        '  <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">×</button>' +
+        '</div>' +
+        (activeSheet.error
+          ? '<div class="error-text">' + esc(activeSheet.error) + '</div>' +
+            '<div class="sheet-actions">' +
+            '  <button type="button" class="btn" data-action="close-sheet">Cancel</button>' +
+            '  <button type="button" class="btn btn-primary" data-action="open-qr-scan">Retry Camera</button>' +
+            '</div>'
+          : '<div class="qr-scanner-box">' +
+            '  <video id="qr-video" class="qr-scanner-video" autoplay playsinline muted></video>' +
+            '  <div class="qr-scanner-reticle" aria-hidden="true"></div>' +
+            '</div>' +
+            '<div id="qr-scan-status" class="qr-scanner-status">' + esc(activeSheet.statusText || 'Starting camera...') + '</div>' +
+            '<div class="sheet-actions">' +
+            '  <button type="button" class="btn btn-full" data-action="close-sheet">Cancel</button>' +
+            '</div>');
     }
   }
 
@@ -1009,8 +1264,7 @@
     const target = e.target.closest('[data-action]');
     if (!target) {
       if (e.target && e.target.id === 'sheet-backdrop') {
-        activeSheet = null;
-        renderSheet();
+        closeSheet();
       }
       return;
     }
@@ -1020,6 +1274,8 @@
       const next = resolveTheme(themePref) === 'dark' ? 'light' : 'dark';
       applyTheme(next);
       renderAll();
+    } else if (action === 'open-qr-scan') {
+      openQrScanner();
     } else if (action === 'pair-tab') {
       pairingTab = target.getAttribute('data-tab') === 'relay' ? 'relay' : 'github-gist';
       pairingError = '';
@@ -1074,8 +1330,7 @@
         openEditSheetForTask(pid, task);
       }
     } else if (action === 'close-sheet') {
-      activeSheet = null;
-      renderSheet();
+      closeSheet();
     } else if (action === 'sheet-type' && activeSheet) {
       activeSheet.type = target.getAttribute('data-card-type') === 'question' ? 'question' : 'task';
       activeSheet.typeUserChosen = true;
@@ -1543,7 +1798,7 @@
   async function boot() {
     applyTheme(themePref);
 
-    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    if (!isNativeApp() && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       try {
         void navigator.serviceWorker.register('./sw.js');
       } catch {
@@ -1551,45 +1806,48 @@
       }
     }
 
+    const capApp =
+      typeof window !== 'undefined' &&
+      window.Capacitor &&
+      window.Capacitor.Plugins &&
+      window.Capacitor.Plugins.App;
+    if (capApp && typeof capApp.addListener === 'function') {
+      capApp.addListener('backButton', () => {
+        if (activeSheet) {
+          closeSheet();
+          return;
+        }
+        if (activeProjectId) {
+          activeProjectId = null;
+          renderAll();
+          return;
+        }
+        if (typeof capApp.exitApp === 'function') {
+          capApp.exitApp();
+        }
+      });
+      capApp.addListener('appUrlOpen', (event) => {
+        if (event && event.url) {
+          const deepPair = parseScannedPairingUrl(event.url);
+          if (deepPair) {
+            void applyPairingCandidate(deepPair);
+          }
+        }
+      });
+      capApp.addListener('appStateChange', (state) => {
+        if (state && state.isActive && config) {
+          void flushOutboxAndSync(true);
+        }
+      });
+    }
+
     const pairInfo = extractPairingFromHash(window.location.hash);
     if (pairInfo) {
       if (window.history && typeof window.history.replaceState === 'function') {
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
       }
-      const candidate = {
-        provider: pairInfo.provider,
-        relayUrl: pairInfo.relayUrl || '',
-        token: pairInfo.token,
-        gistId: pairInfo.gistId || '',
-        apiBaseUrl: pairInfo.apiBaseUrl || '',
-      };
       renderAll();
-      try {
-        const client = getClient(candidate);
-        const freshState = await client.fetchState();
-        config = store.saveConfig(candidate);
-        cachedState = freshState;
-        store.saveCachedState(freshState);
-        isOnline = true;
-        pairingError = '';
-        renderAll();
-        showToast('Paired successfully!', null, null, 2500);
-        if (store.getOutbox().length > 0) {
-          await flushOutboxAndSync(true);
-        }
-      } catch (err) {
-        pairingTab = pairInfo.provider === 'github-gist' ? 'github-gist' : 'relay';
-        pairingDraft = {
-          url: pairInfo.relayUrl || '',
-          token: pairInfo.token || '',
-          gistId: pairInfo.gistId || '',
-        };
-        pairingError =
-          err && err.status === 401
-            ? 'Pairing token was rejected (401 Unauthorized). Please generate a fresh QR link.'
-            : 'Could not verify pairing: ' + (err && err.message ? err.message : 'Network error');
-        renderAll();
-      }
+      await applyPairingCandidate(pairInfo);
       return;
     }
 

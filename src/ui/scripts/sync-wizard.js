@@ -429,13 +429,13 @@ function renderInstallInstructionsHtml(pairing) {
       <div class="sync-qr-card">${pairing?.qrSvg || ''}</div>
       <div class="sync-qr-side">
         <div class="sync-platform-tabs" role="tablist">
-          <button type="button" class="sync-platform-tab ${!isIos ? 'active' : ''}" onclick="setSyncInstallPlatform('android')">Android (Chrome)</button>
+          <button type="button" class="sync-platform-tab ${!isIos ? 'active' : ''}" onclick="setSyncInstallPlatform('android')">Android (APK / Chrome)</button>
           <button type="button" class="sync-platform-tab ${isIos ? 'active' : ''}" onclick="setSyncInstallPlatform('ios')">iOS (Safari)</button>
         </div>
         ${!isIos ? `
           <ol class="sync-install-steps">
-            <li>Scan this QR code with your Android camera and open the link in <strong>Chrome</strong>.</li>
-            <li>Tap <strong>Install App</strong> on the banner (or Chrome <strong>⋮ → Add to home screen → Install</strong>).</li>
+            <li><strong>Native APK (no GitHub Pages needed):</strong> Download <code>cork-android.apk</code> from <a href="${esc(links.androidReleasesUrl || 'https://github.com/P4ckP4ck/cork/releases')}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-weight:600;">GitHub Releases ↗</a>, install it, and tap <strong>Scan QR Code</strong> inside the app.</li>
+            <li><strong>Or Browser PWA:</strong> Scan this QR code with your camera → open in Chrome → tap <strong>Install App</strong>.</li>
           </ol>
         ` : `
           <ol class="sync-install-steps">

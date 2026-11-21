@@ -1448,6 +1448,7 @@ export interface SyncEnvironmentInfo {
     tailscaleIosUrl: string;
     cloudflareSignupUrl: string;
     cloudflareDocsUrl: string;
+    androidReleasesUrl: string;
   };
 }
 
@@ -1544,6 +1545,7 @@ export async function detectSyncEnvironment(): Promise<SyncEnvironmentInfo> {
       tailscaleIosUrl: 'https://apps.apple.com/app/tailscale/id1470499037',
       cloudflareSignupUrl: 'https://dash.cloudflare.com/sign-up',
       cloudflareDocsUrl: 'https://developers.cloudflare.com/workers/wrangler/install-and-update/',
+      androidReleasesUrl: 'https://github.com/P4ckP4ck/cork/releases',
     },
   };
 }

@@ -75,6 +75,7 @@ function loadMobileSyncVm() {
   const code = fs.readFileSync(path.join(repoRoot, 'src/mobile/scripts/sync.js'), 'utf-8');
   const storageMap = new Map();
   const context = vm.createContext({
+    URL,
     URLSearchParams,
     JSON,
     Date,
@@ -106,6 +107,7 @@ function loadMobileSyncVm() {
       parseQuickPriority,
       extractPairTokenFromHash,
       extractPairingFromHash,
+      parseScannedPairingUrl,
       formatRelativeTime,
       normalizeRelayUrlInput,
       createMobileSyncStore,
@@ -1218,6 +1220,62 @@ describe('cork mobile PWA & sync test suite', () => {
       clearSyncConfig();
       unregisterProject(projDir);
       await mockGh.close();
+    }
+  });
+
+  it('Mobile APK / QR scanner: parseScannedPairingUrl handles GitHub, Relay, subpath, deep links, and built bundle includes jsQR', () => {
+    const mobile = loadMobileSyncVm();
+
+    const ghFull = mobile.parseScannedPairingUrl(
+      'https://p4ckp4ck.github.io/cork/#pair-gh=ghp_abc&gist=g123'
+    );
+    assert.equal(ghFull.provider, 'github-gist');
+    assert.equal(ghFull.token, 'ghp_abc');
+    assert.equal(ghFull.gistId, 'g123');
+
+    const relayFull = mobile.parseScannedPairingUrl('https://my-pc.tailnet.ts.net/#pair=secret123');
+    assert.equal(relayFull.provider, 'relay');
+    assert.equal(relayFull.relayUrl, 'https://my-pc.tailnet.ts.net');
+    assert.equal(relayFull.token, 'secret123');
+
+    const relaySubpath = mobile.parseScannedPairingUrl('https://example.com/cork/#pair=secret456');
+    assert.equal(relaySubpath.provider, 'relay');
+    assert.equal(relaySubpath.relayUrl, 'https://example.com/cork');
+    assert.equal(relaySubpath.token, 'secret456');
+
+    const deepGh = mobile.parseScannedPairingUrl('cork://pair#pair-gh=ghp_deep&gist=g999');
+    assert.equal(deepGh.provider, 'github-gist');
+    assert.equal(deepGh.token, 'ghp_deep');
+    assert.equal(deepGh.gistId, 'g999');
+
+    const deepRelayQuery = mobile.parseScannedPairingUrl(
+      'cork://pair?url=https%3A%2F%2Frelay.example.com&token=tok9'
+    );
+    assert.equal(deepRelayQuery.provider, 'relay');
+    assert.equal(deepRelayQuery.relayUrl, 'https://relay.example.com');
+    assert.equal(deepRelayQuery.token, 'tok9');
+
+    const bareGh = mobile.parseScannedPairingUrl('#pair-gh=tok&gist=g1');
+    assert.equal(bareGh.provider, 'github-gist');
+    assert.equal(bareGh.gistId, 'g1');
+
+    const bareRelay = mobile.parseScannedPairingUrl('#pair=tok&url=https%3A%2F%2Fr.example');
+    assert.equal(bareRelay.provider, 'relay');
+    assert.equal(bareRelay.relayUrl, 'https://r.example');
+
+    assert.equal(mobile.parseScannedPairingUrl('https://example.com'), null);
+    assert.equal(mobile.parseScannedPairingUrl('not a url'), null);
+    assert.equal(mobile.parseScannedPairingUrl(''), null);
+
+    const mobileHtml = fs.readFileSync(path.join(repoRoot, 'dist', 'mobile.html'), 'utf-8');
+    const pagesHtml = fs.readFileSync(
+      path.join(repoRoot, 'dist', 'mobile-pages', 'index.html'),
+      'utf-8'
+    );
+    for (const html of [mobileHtml, pagesHtml]) {
+      assert.ok(html.includes('Scan QR Code'));
+      assert.ok(html.includes('__corkJsQrMod'));
+      assert.ok(html.includes('parseScannedPairingUrl'));
     }
   });
 });

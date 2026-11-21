@@ -7,3 +7,4 @@ release/
 .DS_Store
 Thumbs.db
 deploy/cloudflare/generated-assets.ts
+mobile-app/node_modules/

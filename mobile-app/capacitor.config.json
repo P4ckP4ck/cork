@@ -1,0 +1,9 @@
+{
+  "appId": "dev.cork.mobile",
+  "appName": "cork",
+  "webDir": "../dist/mobile-pages",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  }
+}
