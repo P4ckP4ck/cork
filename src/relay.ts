@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCorkHomeDir } from './registry.js';
+import { renderQrTerminal } from './qr.js';
 import { writeJsonAtomic } from './storage.js';
 import { buildPairingUrl, normalizeRelayUrl } from './sync.js';
 import { RelayProjectSnapshot, SyncOperation, SyncOpType } from './types.js';
@@ -24,7 +25,7 @@ const VALID_OP_TYPES = new Set<SyncOpType>([
   'DELETE_TASK',
 ]);
 
-const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <rect width="32" height="32" rx="8" fill="#5e6ad2"/>
   <rect x="6" y="7" width="5.5" height="18" rx="1.8" fill="#fff"/>
   <rect x="13.25" y="7" width="5.5" height="12.5" rx="1.8" fill="#fff" opacity="0.88"/>
@@ -32,7 +33,7 @@ const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
 </svg>
 `;
 
-const MANIFEST_JSON = JSON.stringify(
+export const MANIFEST_JSON = JSON.stringify(
   {
     name: 'cork',
     short_name: 'cork',
@@ -119,6 +120,100 @@ function loadBinaryAsset(filename: string, embeddedBase64: string | undefined): 
     return fs.readFileSync(distFallback);
   }
   return null;
+}
+
+/**
+ * Serve static Mobile PWA assets for a normalized sub-path ('/', '/manifest.json', etc.).
+ * Returns true if the request was handled.
+ */
+export function serveMobilePwaAsset(assetPath: string, res: http.ServerResponse): boolean {
+  if (assetPath === '/' || assetPath === '/index.html') {
+    const html = loadTextAsset(
+      'mobile.html',
+      typeof __CORK_MOBILE_HTML__ !== 'undefined' ? __CORK_MOBILE_HTML__ : undefined
+    );
+    if (!html) {
+      sendJson(res, 500, { error: 'Mobile PWA bundle is unavailable' }, false);
+      return true;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-cache',
+    });
+    res.end(html);
+    return true;
+  }
+
+  if (assetPath === '/manifest.json') {
+    res.writeHead(200, {
+      'Content-Type': 'application/manifest+json; charset=utf-8',
+      'Cache-Control': 'public, max-age=3600',
+    });
+    res.end(MANIFEST_JSON);
+    return true;
+  }
+
+  if (assetPath === '/sw.js') {
+    const sw = loadTextAsset(
+      'mobile-sw.js',
+      typeof __CORK_MOBILE_SW__ !== 'undefined' ? __CORK_MOBILE_SW__ : undefined
+    );
+    if (!sw) {
+      sendJson(res, 500, { error: 'Service worker bundle is unavailable' }, false);
+      return true;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'Cache-Control': 'no-cache',
+    });
+    res.end(sw);
+    return true;
+  }
+
+  if (assetPath === '/icon.svg') {
+    res.writeHead(200, {
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'Cache-Control': 'public, max-age=86400',
+    });
+    res.end(ICON_SVG);
+    return true;
+  }
+
+  if (assetPath === '/icon-192.png') {
+    const png = loadBinaryAsset(
+      'icon-192.png',
+      typeof __CORK_MOBILE_ICON_192__ !== 'undefined' ? __CORK_MOBILE_ICON_192__ : undefined
+    );
+    if (!png) {
+      sendJson(res, 404, { error: 'Icon unavailable' }, false);
+      return true;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'public, max-age=86400',
+    });
+    res.end(png);
+    return true;
+  }
+
+  if (assetPath === '/icon-512.png') {
+    const png = loadBinaryAsset(
+      'icon-512.png',
+      typeof __CORK_MOBILE_ICON_512__ !== 'undefined' ? __CORK_MOBILE_ICON_512__ : undefined
+    );
+    if (!png) {
+      sendJson(res, 404, { error: 'Icon unavailable' }, false);
+      return true;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'public, max-age=86400',
+    });
+    res.end(png);
+    return true;
+  }
+
+  return false;
 }
 
 export class RelayStorage {
@@ -483,85 +578,7 @@ export async function startRelayServer(
       }
 
       // Static PWA assets (public, zero user data)
-      if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-        const html = loadTextAsset(
-          'mobile.html',
-          typeof __CORK_MOBILE_HTML__ !== 'undefined' ? __CORK_MOBILE_HTML__ : undefined
-        );
-        if (!html) {
-          return sendJson(res, 500, { error: 'Mobile PWA bundle is unavailable' }, false);
-        }
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-cache',
-        });
-        res.end(html);
-        return;
-      }
-
-      if (method === 'GET' && pathname === '/manifest.json') {
-        res.writeHead(200, {
-          'Content-Type': 'application/manifest+json; charset=utf-8',
-          'Cache-Control': 'public, max-age=3600',
-        });
-        res.end(MANIFEST_JSON);
-        return;
-      }
-
-      if (method === 'GET' && pathname === '/sw.js') {
-        const sw = loadTextAsset(
-          'mobile-sw.js',
-          typeof __CORK_MOBILE_SW__ !== 'undefined' ? __CORK_MOBILE_SW__ : undefined
-        );
-        if (!sw) {
-          return sendJson(res, 500, { error: 'Service worker bundle is unavailable' }, false);
-        }
-        res.writeHead(200, {
-          'Content-Type': 'application/javascript; charset=utf-8',
-          'Cache-Control': 'no-cache',
-        });
-        res.end(sw);
-        return;
-      }
-
-      if (method === 'GET' && pathname === '/icon.svg') {
-        res.writeHead(200, {
-          'Content-Type': 'image/svg+xml; charset=utf-8',
-          'Cache-Control': 'public, max-age=86400',
-        });
-        res.end(ICON_SVG);
-        return;
-      }
-
-      if (method === 'GET' && pathname === '/icon-192.png') {
-        const png = loadBinaryAsset(
-          'icon-192.png',
-          typeof __CORK_MOBILE_ICON_192__ !== 'undefined' ? __CORK_MOBILE_ICON_192__ : undefined
-        );
-        if (!png) {
-          return sendJson(res, 404, { error: 'Icon unavailable' }, false);
-        }
-        res.writeHead(200, {
-          'Content-Type': 'image/png',
-          'Cache-Control': 'public, max-age=86400',
-        });
-        res.end(png);
-        return;
-      }
-
-      if (method === 'GET' && pathname === '/icon-512.png') {
-        const png = loadBinaryAsset(
-          'icon-512.png',
-          typeof __CORK_MOBILE_ICON_512__ !== 'undefined' ? __CORK_MOBILE_ICON_512__ : undefined
-        );
-        if (!png) {
-          return sendJson(res, 404, { error: 'Icon unavailable' }, false);
-        }
-        res.writeHead(200, {
-          'Content-Type': 'image/png',
-          'Cache-Control': 'public, max-age=86400',
-        });
-        res.end(png);
+      if (method === 'GET' && serveMobilePwaAsset(pathname, res)) {
         return;
       }
 
@@ -623,6 +640,8 @@ export async function startRelayServer(
     console.log(`    cork sync setup --url ${publicUrl} --token ${token}`);
     console.log(`\n  Open on your phone (1-tap pairing):`);
     console.log(`    ${pairingUrl}`);
+    console.log('');
+    console.log(renderQrTerminal(pairingUrl));
     if (host === '127.0.0.1' && !options.publicUrl) {
       console.log(`\n  Tailscale HTTPS tip:`);
       console.log(`    tailscale serve --bg ${activePort}`);

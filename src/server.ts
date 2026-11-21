@@ -7,6 +7,7 @@ import {
   getAgentInstructionStatus,
   injectAgentInstructions,
 } from './agent-instructions.js';
+import { renderQrSvg } from './qr.js';
 import {
   clearServerInfo,
   isSameProjectPath,
@@ -17,9 +18,26 @@ import {
   unregisterProject,
   writeServerInfo,
 } from './registry.js';
+import { RunningRelayHandle, serveMobilePwaAsset, startRelayServer } from './relay.js';
 import { BoardStorage } from './storage.js';
-import { getSyncStatus, readSyncConfig, syncAllProjects, syncProject } from './sync.js';
-import { CardType, Priority } from './types.js';
+import {
+  DEFAULT_GITHUB_PWA_URL,
+  RelayRequestError,
+  buildConfigPairingUrl,
+  buildPairingUrl,
+  clearSyncConfig,
+  detectSyncEnvironment,
+  getSyncStatus,
+  normalizeRelayUrl,
+  parseSyncSetupInput,
+  readSyncConfig,
+  setupGitHubSync,
+  setupSync,
+  syncAllProjects,
+  syncProject,
+  writeSyncConfig,
+} from './sync.js';
+import { CardType, Priority, SyncConfig } from './types.js';
 
 declare const __CORK_UI_HTML__: string | undefined;
 
@@ -210,6 +228,62 @@ export async function startServer(
   const uiHtmlPath = path.join(__dirname, 'ui.html');
   const projectContexts = new Map<string, ProjectContext>();
   let shuttingDown = false;
+  let embeddedRelay: RunningRelayHandle | null = null;
+
+  const redactSyncConfig = (cfg: SyncConfig) => ({
+    provider: cfg.provider === 'github-gist' ? 'github-gist' : 'relay',
+    relayUrl: cfg.relayUrl,
+    autoSync: cfg.autoSync,
+    ...(cfg.gistId ? { gistId: cfg.gistId } : {}),
+    ...(cfg.githubUser ? { githubUser: cfg.githubUser } : {}),
+    ...(cfg.pwaUrl ? { pwaUrl: cfg.pwaUrl } : {}),
+  });
+
+  const checkPwaReachable = async (targetUrl: string): Promise<boolean> => {
+    if (process.env.CORK_OFFLINE_DETECT === '1') return false;
+    try {
+      const r = await fetch(targetUrl, {
+        method: 'HEAD',
+        signal: AbortSignal.timeout(1200),
+      });
+      return r.ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const buildPairingPayload = async (cfg: SyncConfig) => {
+    const provider = cfg.provider === 'github-gist' ? 'github-gist' : 'relay';
+    const pairingUrl = buildConfigPairingUrl(cfg);
+    const qrSvg = renderQrSvg(pairingUrl);
+    let previewUrl: string;
+    if (provider === 'github-gist') {
+      const parts = [
+        `pair-gh=${encodeURIComponent(cfg.token)}`,
+        `gist=${encodeURIComponent(cfg.gistId || '')}`,
+      ];
+      if (cfg.apiBaseUrl) {
+        parts.push(`api=${encodeURIComponent(cfg.apiBaseUrl)}`);
+      }
+      previewUrl = `/mobile/#${parts.join('&')}`;
+    } else {
+      previewUrl = `/mobile/#pair=${encodeURIComponent(cfg.token)}&url=${encodeURIComponent(cfg.relayUrl)}`;
+    }
+    const pwaUrl = cfg.pwaUrl || DEFAULT_GITHUB_PWA_URL;
+    const pwaReachable = provider === 'github-gist' ? await checkPwaReachable(pwaUrl) : true;
+
+    return {
+      provider,
+      pairingUrl,
+      previewUrl,
+      qrSvg,
+      pwaUrl,
+      pwaReachable,
+      ...(provider === 'github-gist' && cfg.gistId
+        ? { gistId: cfg.gistId, gistUrl: cfg.relayUrl || `https://gist.github.com/${cfg.gistId}` }
+        : { relayUrl: cfg.relayUrl }),
+    };
+  };
 
   const broadcast = (ctx: ProjectContext, event: string, payload: unknown) => {
     const msg = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -381,6 +455,20 @@ export async function startServer(
         return;
       }
 
+      // Local Mobile PWA Preview
+      if (method === 'GET' && pathname === '/mobile') {
+        res.writeHead(302, { Location: '/mobile/' });
+        res.end();
+        return;
+      }
+
+      if (method === 'GET' && pathname.startsWith('/mobile/')) {
+        const subPath = pathname.slice('/mobile'.length) || '/';
+        if (serveMobilePwaAsset(subPath, res)) {
+          return;
+        }
+      }
+
       // Health probe
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, {
@@ -473,10 +561,251 @@ export async function startServer(
         return sendJson(res, 200, ctx.storage.readArchive());
       }
 
-      // Sync status and manual trigger
+      // Sync status, wizard setup, pairing QR, and manual trigger
       if (method === 'GET' && pathname === '/api/sync/status') {
         const status = await getSyncStatus();
         return sendJson(res, 200, status);
+      }
+
+      if (method === 'GET' && pathname === '/api/sync/environment') {
+        return sendJson(res, 200, await detectSyncEnvironment());
+      }
+
+      if (method === 'GET' && pathname === '/api/sync/pairing') {
+        const cfg = readSyncConfig();
+        if (!cfg) {
+          return sendJson(res, 200, { configured: false });
+        }
+        return sendJson(res, 200, {
+          configured: true,
+          ...(await buildPairingPayload(cfg)),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/sync/setup') {
+        const body = await readBody(req);
+        const rawParsed =
+          typeof body.rawInput === 'string' && body.rawInput.trim()
+            ? parseSyncSetupInput(body.rawInput)
+            : {};
+        const provider =
+          body.provider === 'github-gist' || body.provider === 'relay'
+            ? body.provider
+            : rawParsed.provider || (body.gistId || rawParsed.gistId ? 'github-gist' : 'relay');
+        const autoSync = body.autoSync !== false;
+
+        try {
+          let savedConfig: SyncConfig;
+          let reusedExisting: boolean | undefined;
+
+          if (provider === 'github-gist') {
+            const token =
+              (typeof body.token === 'string' ? body.token.trim() : '') ||
+              rawParsed.token ||
+              '';
+            if (!token) {
+              return sendJson(res, 400, { error: 'GitHub token is required.' });
+            }
+            const gistId =
+              (typeof body.gistId === 'string' ? body.gistId.trim() : '') ||
+              rawParsed.gistId ||
+              undefined;
+            const pwaUrl =
+              typeof body.pwaUrl === 'string' && body.pwaUrl.trim()
+                ? body.pwaUrl.trim()
+                : undefined;
+            const apiBaseUrl =
+              (typeof body.apiBaseUrl === 'string' && body.apiBaseUrl.trim()
+                ? body.apiBaseUrl.trim()
+                : undefined) || rawParsed.apiBaseUrl;
+
+            const resSetup = await setupGitHubSync(token, {
+              gistId,
+              pwaUrl,
+              autoSync,
+              apiBaseUrl,
+            });
+            savedConfig = resSetup.config;
+            reusedExisting = resSetup.reusedExisting;
+          } else {
+            const relayUrl =
+              (typeof body.relayUrl === 'string' ? body.relayUrl.trim() : '') ||
+              rawParsed.relayUrl ||
+              '';
+            const token =
+              (typeof body.token === 'string' ? body.token.trim() : '') ||
+              rawParsed.token ||
+              '';
+            if (!relayUrl || !token) {
+              return sendJson(res, 400, { error: 'Both relayUrl and token are required.' });
+            }
+            const resSetup = await setupSync(relayUrl, token, autoSync);
+            savedConfig = resSetup.config;
+          }
+
+          let initialSync: {
+            syncedCount: number;
+            appliedCount: number;
+            errors: Array<{ projectPath: string; error: string }>;
+          } = { syncedCount: 0, appliedCount: 0, errors: [] };
+          try {
+            for (const openCtx of projectContexts.values()) {
+              openCtx.suppressSyncUntil = Date.now() + 2000;
+            }
+            const allRes = await syncAllProjects({ config: savedConfig });
+            let appliedTotal = 0;
+            for (const item of allRes.synced) {
+              appliedTotal += item.appliedCount;
+              const matchCtx = projectContexts.get(projectKey(item.projectPath));
+              if (matchCtx) {
+                matchCtx.suppressSyncUntil = Date.now() + 2000;
+                if (item.appliedCount > 0) {
+                  broadcast(matchCtx, 'sync', {
+                    file: matchCtx.storage.backlogFilename,
+                    ts: Date.now(),
+                  });
+                }
+              }
+            }
+            initialSync = {
+              syncedCount: allRes.synced.length,
+              appliedCount: appliedTotal,
+              errors: allRes.errors,
+            };
+          } catch (syncErr) {
+            initialSync = {
+              syncedCount: 0,
+              appliedCount: 0,
+              errors: [
+                {
+                  projectPath: defaultCtx.projectPath,
+                  error: syncErr instanceof Error ? syncErr.message : String(syncErr),
+                },
+              ],
+            };
+          }
+
+          return sendJson(res, 200, {
+            ok: true,
+            config: redactSyncConfig(savedConfig),
+            ...(reusedExisting !== undefined ? { reusedExisting } : {}),
+            ...(await buildPairingPayload(savedConfig)),
+            initialSync,
+          });
+        } catch (err) {
+          if (err instanceof RelayRequestError) {
+            return sendJson(res, err.status, { error: err.message });
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          return sendJson(res, 400, { error: msg });
+        }
+      }
+
+      if (method === 'PATCH' && pathname === '/api/sync/config') {
+        const existing = readSyncConfig();
+        if (!existing) {
+          return sendJson(res, 400, { error: 'Sync is not configured.' });
+        }
+        const body = await readBody(req);
+        const nextCfg: SyncConfig = { ...existing };
+        if (typeof body.autoSync === 'boolean') {
+          nextCfg.autoSync = body.autoSync;
+        }
+        if (typeof body.pwaUrl === 'string' && body.pwaUrl.trim()) {
+          try {
+            nextCfg.pwaUrl = normalizeRelayUrl(body.pwaUrl);
+          } catch (err) {
+            return sendJson(res, 400, {
+              error: err instanceof Error ? err.message : 'Invalid PWA URL',
+            });
+          }
+        }
+        const saved = writeSyncConfig(nextCfg);
+        return sendJson(res, 200, {
+          ok: true,
+          status: await getSyncStatus(),
+          pairing: await buildPairingPayload(saved),
+        });
+      }
+
+      if (method === 'DELETE' && pathname === '/api/sync/config') {
+        const removed = clearSyncConfig();
+        return sendJson(res, 200, { ok: true, removed });
+      }
+
+      if (method === 'POST' && pathname === '/api/sync/relay/start') {
+        const body = await readBody(req);
+        const publicUrl =
+          typeof body.publicUrl === 'string' && body.publicUrl.trim()
+            ? body.publicUrl.trim()
+            : undefined;
+        const token =
+          typeof body.token === 'string' && body.token.trim() ? body.token.trim() : undefined;
+        const port =
+          typeof body.port === 'number' &&
+          Number.isInteger(body.port) &&
+          body.port >= 0 &&
+          body.port <= 65535
+            ? body.port
+            : 4180;
+
+        if (embeddedRelay) {
+          const effectivePublic = publicUrl ? normalizeRelayUrl(publicUrl) : embeddedRelay.publicUrl;
+          const pairingUrl = buildPairingUrl(effectivePublic, embeddedRelay.token);
+          return sendJson(res, 200, {
+            ok: true,
+            alreadyRunning: true,
+            port: embeddedRelay.port,
+            url: embeddedRelay.url,
+            publicUrl: effectivePublic,
+            token: embeddedRelay.token,
+            pairingUrl,
+            qrSvg: renderQrSvg(pairingUrl),
+          });
+        }
+
+        try {
+          const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`, {
+            signal: AbortSignal.timeout(600),
+          });
+          if (healthRes.ok) {
+            const healthData = (await healthRes.json()) as { ok?: unknown; service?: unknown };
+            if (healthData?.ok === true && healthData?.service === 'cork-relay') {
+              const effectivePublic = publicUrl
+                ? normalizeRelayUrl(publicUrl)
+                : `http://127.0.0.1:${port}`;
+              return sendJson(res, 200, {
+                ok: true,
+                alreadyRunning: true,
+                external: true,
+                port,
+                url: `http://127.0.0.1:${port}`,
+                publicUrl: effectivePublic,
+              });
+            }
+          }
+        } catch {
+          // Port not running cork-relay yet
+        }
+
+        embeddedRelay = await startRelayServer({
+          port,
+          host: '127.0.0.1',
+          publicUrl,
+          token,
+          quiet: true,
+        });
+        const pairingUrl = buildPairingUrl(embeddedRelay.publicUrl, embeddedRelay.token);
+        return sendJson(res, 200, {
+          ok: true,
+          alreadyRunning: false,
+          port: embeddedRelay.port,
+          url: embeddedRelay.url,
+          publicUrl: embeddedRelay.publicUrl,
+          token: embeddedRelay.token,
+          pairingUrl,
+          qrSvg: renderQrSvg(pairingUrl),
+        });
       }
 
       if (method === 'POST' && pathname === '/api/sync') {
@@ -761,18 +1090,24 @@ export async function startServer(
         }
       }
 
-      if (!server.listening) {
-        resolve();
-        return;
-      }
+      const relayToClose = embeddedRelay;
+      embeddedRelay = null;
+      const closeRelayPromise = relayToClose ? relayToClose.close().catch(() => {}) : Promise.resolve();
 
-      server.closeAllConnections?.();
-      server.close((err) => {
-        if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
-          reject(err);
-        } else {
+      void closeRelayPromise.then(() => {
+        if (!server.listening) {
           resolve();
+          return;
         }
+
+        server.closeAllConnections?.();
+        server.close((err) => {
+          if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+            reject(err);
+          } else {
+            resolve();
+          }
+        });
       });
     });
     return closingPromise;

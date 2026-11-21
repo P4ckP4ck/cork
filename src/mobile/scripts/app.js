@@ -15,7 +15,11 @@
   let isOnline = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
   let activeSheet = null; // { kind: 'quick-add' | 'edit' | 'settings', ... }
   let pairingError = '';
+  let pairingTab = 'github-gist'; // 'github-gist' | 'relay'
+  let pairingDraft = { url: '', token: '', gistId: '' };
   let toastTimer = null;
+  let deferredInstallPrompt = null;
+  let installBannerDismissed = false;
   const retractedOpIds = new Set();
 
   function esc(str) {
@@ -46,9 +50,33 @@
     }
   }
 
+  function isStandalonePwa() {
+    if (typeof window === 'undefined') return false;
+    if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) {
+      return true;
+    }
+    return Boolean(typeof navigator !== 'undefined' && navigator.standalone === true);
+  }
+
+  function isIosDevice() {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    return /iPad|iPhone|iPod/.test(ua) && !(typeof window !== 'undefined' && window.MSStream);
+  }
+
+  function isQuestionsCategoryObj(cat) {
+    if (!cat) return false;
+    const id = String(cat.id || '').toLowerCase();
+    const name = String(cat.name || '').trim().toLowerCase();
+    return id === 'cat-questions' || name === 'questions';
+  }
+
   function getClient(cfg) {
     const active = cfg || config;
     if (!active) return null;
+    if (active.provider === 'github-gist') {
+      return new MobileGitHubGistClient(active.token, active.gistId, active.apiBaseUrl);
+    }
     return new MobileRelayClient(active.relayUrl, active.token);
   }
 
@@ -67,6 +95,17 @@
   function getActiveProject(mergedProjects) {
     if (!activeProjectId) return null;
     return mergedProjects.find((p) => p.projectId === activeProjectId) || null;
+  }
+
+  function getBlockedTaskIds(project) {
+    const tasks = (project && project.board && project.board.tasks) || [];
+    const blocked = new Set();
+    for (const t of tasks) {
+      if (!t.done && t.type === 'question' && !(t.answer || '').trim() && t.relatedTaskId) {
+        blocked.add(t.relatedTaskId);
+      }
+    }
+    return blocked;
   }
 
   function showToast(message, actionLabel, actionHandler, durationMs) {
@@ -127,7 +166,12 @@
       isSyncing = false;
       renderAll();
       if (!silent) {
-        showToast('Synced with relay', null, null, 2000);
+        showToast(
+          config && config.provider === 'github-gist' ? 'Synced with GitHub Gist' : 'Synced with relay',
+          null,
+          null,
+          2000
+        );
       }
       return true;
     } catch (err) {
@@ -161,7 +205,6 @@
         renderAll();
         return;
       }
-      // Optimistically reflect op inside cachedState.pendingOps too
       const pendingOps = Array.isArray(cachedState.pendingOps) ? [...cachedState.pendingOps] : [];
       if (!pendingOps.some((p) => p.opId === op.opId)) {
         pendingOps.push(op);
@@ -225,6 +268,32 @@
       },
       5000
     );
+  }
+
+  function openEditSheetForTask(pid, task) {
+    const isQ = task.type === 'question';
+    activeSheet = {
+      kind: 'edit',
+      projectId: pid,
+      taskId: task.id,
+      originalTitle: task.title,
+      originalDescription: task.description || '',
+      originalCategoryId: task.categoryId,
+      originalPriority: task.priority || 'normal',
+      originalType: isQ ? 'question' : 'task',
+      originalAnswer: task.answer || '',
+      originalRelatedTaskId: task.relatedTaskId || '',
+      title: task.title,
+      description: task.description || '',
+      categoryId: task.categoryId,
+      priority: task.priority || 'normal',
+      type: isQ ? 'question' : 'task',
+      answer: task.answer || '',
+      relatedTaskId: task.relatedTaskId || '',
+      confirmDelete: false,
+      autoFocusAnswer: isQ && !(task.answer || '').trim(),
+    };
+    renderSheet();
   }
 
   /* Rendering */
@@ -323,28 +392,68 @@
       '</div>';
   }
 
-  function renderTaskCardHtml(projectId, task, projectLabel) {
+  function renderTaskCardHtml(projectId, task, projectLabel, isBlocked) {
     const prio = task.priority || 'normal';
+    const isQ = task.type === 'question';
+    const isAnswered = isQ && Boolean((task.answer || '').trim());
     const cloudIcon =
       '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
       '<path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 4 4 0 0 0 7 18z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>' +
       '</svg>';
 
+    const leftActionBtn =
+      isQ && !isAnswered
+        ? '<button type="button" class="task-question-btn" data-action="open-edit" data-project-id="' +
+          esc(projectId) +
+          '" data-task-id="' +
+          esc(task.id) +
+          '" aria-label="Answer question">?</button>'
+        : '<button type="button" class="task-check-btn' +
+          (task.done ? ' done' : '') +
+          '" data-action="complete-task" data-project-id="' +
+          esc(projectId) +
+          '" data-task-id="' +
+          esc(task.id) +
+          '" aria-label="Mark task done">' +
+          (task.done ? '✓' : '') +
+          '</button>';
+
+    const cardClasses = [
+      'task-card',
+      'prio-' + esc(prio),
+      isQ ? 'is-question' : '',
+      isQ ? (isAnswered ? 'is-answered' : 'is-unanswered') : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
     return (
       '<div class="task-swipe-wrap" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '">' +
       '  <div class="task-swipe-underlay" aria-hidden="true">' +
       '    <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M5 13l4 4L19 7" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
-      '    <span>Complete</span>' +
+      '    <span>' + (isQ && !isAnswered ? 'Answer' : 'Complete') + '</span>' +
       '  </div>' +
-      '  <div class="task-card prio-' + esc(prio) + '" data-action="open-edit" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '">' +
-      '    <button type="button" class="task-check-btn' + (task.done ? ' done' : '') + '" data-action="complete-task" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '" aria-label="Mark task done">' +
-      (task.done ? '✓' : '') +
-      '    </button>' +
+      '  <div class="' + cardClasses + '" data-action="open-edit" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '">' +
+      '    ' + leftActionBtn +
       '    <div class="task-body">' +
       '      <div class="task-title' + (task.done ? ' done' : '') + '">' + esc(task.title) + '</div>' +
       (task.description ? '<div class="task-desc">' + esc(task.description) + '</div>' : '') +
+      (isQ && isAnswered
+        ? '<div class="task-answer-preview"><strong>Answer:</strong> ' + esc(task.answer) + '</div>'
+        : '') +
       '      <div class="task-meta">' +
       '        <span class="meta-pill prio-' + esc(prio) + '">' + esc(prio) + '</span>' +
+      (isQ
+        ? '<span class="meta-pill ' +
+          (isAnswered ? 'question-answered' : 'question-waiting') +
+          '">' +
+          (isAnswered ? 'Answered' : 'Needs answer') +
+          '</span>'
+        : '') +
+      (isQ && task.relatedTaskId
+        ? '<span class="meta-pill project">for ' + esc(task.relatedTaskId) + '</span>'
+        : '') +
+      (!isQ && isBlocked ? '<span class="meta-pill question-waiting">Blocked</span>' : '') +
       (projectLabel ? '<span class="meta-pill project">' + esc(projectLabel) + '</span>' : '') +
       (task.createdBy === 'agent' ? '<span class="meta-pill agent">agent</span>' : '') +
       (task.pendingSync ? '<span class="meta-pill cloud">' + cloudIcon + ' Pending sync</span>' : '') +
@@ -356,24 +465,66 @@
   }
 
   function renderPairingGate(main) {
+    const isGh = pairingTab === 'github-gist';
     main.innerHTML =
       '<div class="pairing-card">' +
-      '  <h1>Connect to cork relay</h1>' +
-      '  <p>Enter your relay bearer token (or scan/open the pairing link printed by <code>cork relay</code>).</p>' +
+      '  <h1>Connect cork mobile</h1>' +
+      '  <p>Scan the QR code in cork on your computer for 1-tap setup, or connect manually below.</p>' +
+      '  <div class="pairing-tabs" role="tablist">' +
+      '    <button type="button" class="pairing-tab' + (isGh ? ' active' : '') + '" data-action="pair-tab" data-tab="github-gist">GitHub Gist</button>' +
+      '    <button type="button" class="pairing-tab' + (!isGh ? ' active' : '') + '" data-action="pair-tab" data-tab="relay">Self-Hosted Relay</button>' +
+      '  </div>' +
       '  <form id="pairing-form" class="field-group">' +
-      '    <div class="field-group">' +
-      '      <label class="field-label" for="pair-url">Relay URL (optional if same host)</label>' +
-      '      <input id="pair-url" class="input" type="url" placeholder="Same origin (leave empty)" value="" />' +
-      '    </div>' +
-      '    <div class="field-group">' +
-      '      <label class="field-label" for="pair-token">API Token</label>' +
-      '      <input id="pair-token" class="input" type="password" placeholder="Paste token from cork relay" required autocomplete="off" />' +
-      '    </div>' +
+      (isGh
+        ? '    <div class="field-group">' +
+          '      <label class="field-label" for="pair-gh-token">GitHub Token (gist scope)</label>' +
+          '      <input id="pair-gh-token" class="input" type="password" placeholder="ghp_... or github_pat_..." value="' + esc(pairingDraft.token) + '" required autocomplete="off" />' +
+          '    </div>' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="pair-gh-gist">Gist ID</label>' +
+          '      <input id="pair-gh-gist" class="input" type="text" placeholder="32-char secret Gist ID" value="' + esc(pairingDraft.gistId) + '" required autocomplete="off" />' +
+          '    </div>'
+        : '    <div class="field-group">' +
+          '      <label class="field-label" for="pair-url">Relay URL (optional if same host)</label>' +
+          '      <input id="pair-url" class="input" type="url" placeholder="Same origin (leave empty)" value="' + esc(pairingDraft.url) + '" />' +
+          '    </div>' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="pair-token">API Token</label>' +
+          '      <input id="pair-token" class="input" type="password" placeholder="Paste token from cork relay" value="' + esc(pairingDraft.token) + '" required autocomplete="off" />' +
+          '    </div>') +
       (pairingError ? '<div class="error-text">' + esc(pairingError) + '</div>' : '') +
       '    <button type="submit" class="btn btn-primary btn-full">Connect</button>' +
       '  </form>' +
-      '  <div class="pairing-hint">Tip: Run `cork relay` on your server and open the #pair=... URL on your phone for 1-tap setup.</div>' +
+      '  <div class="pairing-hint">' +
+      (isGh
+        ? 'Tip: Click "Mobile sync" in cork on your desktop (or run `cork sync wizard`) to create your secret Gist and scan the QR code.'
+        : 'Tip: Run `cork relay` on your server and scan the QR code / open the #pair=... URL for 1-tap setup.') +
+      '</div>' +
       '</div>';
+  }
+
+  function renderInstallBannerHtml() {
+    if (isStandalonePwa() || installBannerDismissed) return '';
+    if (deferredInstallPrompt) {
+      return (
+        '<div class="install-banner">' +
+        '  <div class="install-banner-text"><strong>Install cork</strong> on your home screen for instant offline access.</div>' +
+        '  <div class="install-banner-actions">' +
+        '    <button type="button" class="install-banner-btn" data-action="install-pwa">Install App</button>' +
+        '    <button type="button" class="install-banner-close" data-action="dismiss-install" aria-label="Dismiss">×</button>' +
+        '  </div>' +
+        '</div>'
+      );
+    }
+    if (isIosDevice()) {
+      return (
+        '<div class="install-banner">' +
+        '  <div class="install-banner-text"><strong>Install cork:</strong> Tap Safari\'s <strong>Share</strong> button, then <strong>Add to Home Screen</strong>.</div>' +
+        '  <button type="button" class="install-banner-close" data-action="dismiss-install" aria-label="Dismiss">×</button>' +
+        '</div>'
+      );
+    }
+    return '';
   }
 
   function renderHub(main, merged) {
@@ -398,12 +549,23 @@
     if (q) {
       const matches = [];
       for (const proj of merged) {
+        const blockedSet = getBlockedTaskIds(proj);
         const tasks = (proj.board && proj.board.tasks) || [];
         for (const t of tasks) {
           if (t.done) continue;
-          const hay = (t.title + '\n' + (t.description || '') + '\n' + t.id).toLowerCase();
+          const hay = (
+            t.title +
+            '\n' +
+            (t.description || '') +
+            '\n' +
+            (t.answer || '') +
+            '\n' +
+            (t.relatedTaskId || '') +
+            '\n' +
+            t.id
+          ).toLowerCase();
           if (hay.includes(q)) {
-            matches.push({ proj, task: t });
+            matches.push({ proj, task: t, isBlocked: blockedSet.has(t.id) });
           }
         }
       }
@@ -423,7 +585,8 @@
               renderTaskCardHtml(
                 m.proj.projectId,
                 m.task,
-                m.proj.projectName || m.proj.projectId
+                m.proj.projectName || m.proj.projectId,
+                m.isBlocked
               )
             )
             .join('') +
@@ -433,7 +596,7 @@
       contentHtml =
         '<div class="empty-state">' +
         '  <h2>No synced projects yet</h2>' +
-        '  <p>On your computer, run <code>cork sync setup</code> and <code>cork sync --all</code> to push your boards here.</p>' +
+        '  <p>On your computer, run <code>cork sync --all</code> (or click Sync Now in cork) to push your boards here.</p>' +
         '</div>';
     } else {
       contentHtml =
@@ -457,6 +620,9 @@
               '      <div class="project-card-time">Synced ' + esc(formatRelativeTime(proj.syncedAt)) + '</div>' +
               '    </div>' +
               '    <div class="project-card-badges">' +
+              (proj.unansweredQuestionCount > 0
+                ? '<span class="badge badge-question">? ' + proj.unansweredQuestionCount + '</span>'
+                : '') +
               (proj.pendingCount > 0
                 ? '<span class="badge badge-pending">' + proj.pendingCount + ' pending</span>'
                 : '') +
@@ -480,19 +646,22 @@
       '    <span class="search-box-icon" aria-hidden="true">' +
       '      <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
       '    </span>' +
-      '    <input id="hub-search-input" class="search-input" type="search" placeholder="Search tasks across all projects..." value="' + esc(searchQuery) + '" />' +
+      '    <input id="hub-search-input" class="search-input" type="search" placeholder="Search tasks & questions..." value="' + esc(searchQuery) + '" />' +
       (searchQuery
         ? '<button type="button" class="search-clear-btn" data-action="clear-search" aria-label="Clear search">×</button>'
         : '') +
       '  </div>' +
       bannerHtml +
       '</div>' +
+      renderInstallBannerHtml() +
       contentHtml;
   }
 
   function renderProjectView(main, project) {
     const categories = (project.board && project.board.categories) || [];
     const tasks = (project.board && project.board.tasks) || [];
+    const blockedSet = getBlockedTaskIds(project);
+
     let currentCatId = activeCategoryByProject[project.projectId];
     if (!currentCatId || !categories.some((c) => c.id === currentCatId)) {
       currentCatId = categories[0] ? categories[0].id : null;
@@ -515,9 +684,9 @@
     const catTasks = tasks.filter((t) => t.categoryId === currentCatId);
     const listHtml =
       catTasks.length === 0
-        ? '<div class="empty-state"><h2>All clear here</h2><p>Tap + below to add a task to this category.</p></div>'
+        ? '<div class="empty-state"><h2>All clear here</h2><p>Tap + below to add a task or question to this category.</p></div>'
         : '<div class="task-list">' +
-          catTasks.map((t) => renderTaskCardHtml(project.projectId, t, '')).join('') +
+          catTasks.map((t) => renderTaskCardHtml(project.projectId, t, '', blockedSet.has(t.id))).join('') +
           '</div>';
 
     main.innerHTML =
@@ -586,11 +755,14 @@
       if (selectedProj && !cats.some((c) => c.id === activeSheet.categoryId)) {
         activeSheet.categoryId = cats[0] ? cats[0].id : '';
       }
+      const isQ = activeSheet.type === 'question';
+      const projTasks = (selectedProj && selectedProj.board && selectedProj.board.tasks) || [];
+      const linkableTasks = projTasks.filter((t) => !t.done && t.type !== 'question');
 
       panel.innerHTML =
         '<div class="sheet-handle"></div>' +
         '<div class="sheet-header">' +
-        '  <div class="sheet-title">Quick Add Task</div>' +
+        '  <div class="sheet-title">' + (isQ ? 'New Question' : 'Quick Add Task') + '</div>' +
         '  <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">×</button>' +
         '</div>' +
         '<form id="quick-add-form" class="field-group">' +
@@ -608,6 +780,13 @@
         '    </select>' +
         '  </div>' +
         '  <div class="field-group">' +
+        '    <label class="field-label">Card Type</label>' +
+        '    <div class="pill-row">' +
+        '      <button type="button" class="choice-pill' + (!isQ ? ' active' : '') + '" data-action="sheet-type" data-card-type="task">Task</button>' +
+        '      <button type="button" class="choice-pill' + (isQ ? ' active' : '') + '" data-action="sheet-type" data-card-type="question">Question</button>' +
+        '    </div>' +
+        '  </div>' +
+        '  <div class="field-group">' +
         '    <label class="field-label">Category</label>' +
         '    <div class="pill-row">' +
         cats
@@ -621,9 +800,27 @@
         '    </div>' +
         '  </div>' +
         '  <div class="field-group">' +
-        '    <label class="field-label" for="qa-title">Title</label>' +
-        '    <input id="qa-title" class="input" type="text" placeholder="What needs doing? (!high / !low)" value="' + esc(activeSheet.title || '') + '" required />' +
+        '    <label class="field-label" for="qa-title">' + (isQ ? 'Question' : 'Title') + '</label>' +
+        '    <input id="qa-title" class="input" type="text" placeholder="' +
+        (isQ ? 'What needs clarifying? (!high / !low)' : 'What needs doing? (!high / !low)') +
+        '" value="' + esc(activeSheet.title || '') + '" required />' +
         '  </div>' +
+        (isQ && linkableTasks.length > 0
+          ? '  <div class="field-group">' +
+            '    <label class="field-label" for="qa-related">Blocks task (optional)</label>' +
+            '    <select id="qa-related" class="select">' +
+            '      <option value="">(None — standalone question)</option>' +
+            linkableTasks
+              .map(
+                (t) =>
+                  '<option value="' + esc(t.id) + '"' +
+                  (activeSheet.relatedTaskId === t.id ? ' selected' : '') +
+                  '>' + esc(t.id + ' — ' + t.title) + '</option>'
+              )
+              .join('') +
+            '    </select>' +
+            '  </div>'
+          : '') +
         '  <div class="field-group">' +
         '    <label class="field-label">Priority</label>' +
         '    <div class="pill-row">' +
@@ -643,7 +840,7 @@
         '  </div>' +
         '  <div class="sheet-actions">' +
         '    <button type="button" class="btn" data-action="close-sheet">Cancel</button>' +
-        '    <button type="submit" class="btn btn-primary">Add Task</button>' +
+        '    <button type="submit" class="btn btn-primary">' + (isQ ? 'Add Question' : 'Add Task') + '</button>' +
         '  </div>' +
         '</form>';
 
@@ -657,17 +854,61 @@
     if (activeSheet.kind === 'edit') {
       const proj = merged.find((p) => p.projectId === activeSheet.projectId);
       const cats = (proj && proj.board && proj.board.categories) || [];
+      const projTasks = (proj && proj.board && proj.board.tasks) || [];
+      const linkableTasks = projTasks.filter(
+        (t) => t.id !== activeSheet.taskId && t.type !== 'question'
+      );
+      const isQ = activeSheet.type === 'question';
+      const isUnanswered = isQ && !(activeSheet.answer || '').trim();
+      const sheetHeading = isQ
+        ? (isUnanswered ? 'Answer Question · ' : 'Question · ') + esc(activeSheet.taskId)
+        : 'Edit Task · ' + esc(activeSheet.taskId);
+
       panel.innerHTML =
         '<div class="sheet-handle"></div>' +
         '<div class="sheet-header">' +
-        '  <div class="sheet-title">Edit Task · ' + esc(activeSheet.taskId) + '</div>' +
+        '  <div class="sheet-title">' + sheetHeading + '</div>' +
         '  <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">×</button>' +
         '</div>' +
         '<form id="edit-task-form" class="field-group">' +
+        (isQ
+          ? '  <div class="field-group">' +
+            '    <label class="field-label" for="ed-answer">Your Answer</label>' +
+            '    <textarea id="ed-answer" class="textarea" placeholder="Write your clarification or decision for the agent...">' + esc(activeSheet.answer || '') + '</textarea>' +
+            '    <div class="field-hint">Saving keeps the question open so your agent can read your answer and continue.</div>' +
+            '  </div>'
+          : '') +
         '  <div class="field-group">' +
-        '    <label class="field-label" for="ed-title">Title</label>' +
+        '    <label class="field-label" for="ed-title">' + (isQ ? 'Question' : 'Title') + '</label>' +
         '    <input id="ed-title" class="input" type="text" value="' + esc(activeSheet.title) + '" required />' +
         '  </div>' +
+        '  <div class="field-group">' +
+        '    <label class="field-label">Card Type</label>' +
+        '    <div class="pill-row">' +
+        '      <button type="button" class="choice-pill' + (!isQ ? ' active' : '') + '" data-action="sheet-type" data-card-type="task">Task</button>' +
+        '      <button type="button" class="choice-pill' + (isQ ? ' active' : '') + '" data-action="sheet-type" data-card-type="question">Question</button>' +
+        '    </div>' +
+        '  </div>' +
+        (isQ && (linkableTasks.length > 0 || activeSheet.relatedTaskId)
+          ? '  <div class="field-group">' +
+            '    <label class="field-label" for="ed-related">Blocks task</label>' +
+            '    <select id="ed-related" class="select">' +
+            '      <option value="">(None — standalone question)</option>' +
+            linkableTasks
+              .map(
+                (t) =>
+                  '<option value="' + esc(t.id) + '"' +
+                  (activeSheet.relatedTaskId === t.id ? ' selected' : '') +
+                  '>' + esc(t.id + ' — ' + t.title) + '</option>'
+              )
+              .join('') +
+            (activeSheet.relatedTaskId &&
+            !linkableTasks.some((t) => t.id === activeSheet.relatedTaskId)
+              ? '<option value="' + esc(activeSheet.relatedTaskId) + '" selected>' + esc(activeSheet.relatedTaskId) + '</option>'
+              : '') +
+            '    </select>' +
+            '  </div>'
+          : '') +
         '  <div class="field-group">' +
         '    <label class="field-label">Category</label>' +
         '    <div class="pill-row">' +
@@ -695,7 +936,7 @@
         '    </div>' +
         '  </div>' +
         '  <div class="field-group">' +
-        '    <label class="field-label" for="ed-desc">Description</label>' +
+        '    <label class="field-label" for="ed-desc">' + (isQ ? 'Agent Context' : 'Description') + '</label>' +
         '    <textarea id="ed-desc" class="textarea">' + esc(activeSheet.description) + '</textarea>' +
         '  </div>' +
         '  <div class="sheet-actions">' +
@@ -703,14 +944,25 @@
         (activeSheet.confirmDelete ? 'Confirm Delete?' : 'Delete') +
         '    </button>' +
         '    <button type="button" class="btn btn-success" data-action="edit-complete">Done</button>' +
-        '    <button type="submit" class="btn btn-primary">Save</button>' +
+        '    <button type="submit" class="btn btn-primary">' + (isQ ? 'Save Answer' : 'Save') + '</button>' +
         '  </div>' +
         '</form>';
+
+      if (activeSheet.autoFocusAnswer) {
+        activeSheet.autoFocusAnswer = false;
+        setTimeout(() => {
+          const ansEl = document.getElementById('ed-answer');
+          if (ansEl) ansEl.focus();
+        }, 40);
+      }
       return;
     }
 
     if (activeSheet.kind === 'settings') {
-      const relayDisplay = (config && config.relayUrl) || window.location.origin;
+      const isGh = config && config.provider === 'github-gist';
+      const syncDisplay = isGh
+        ? 'Provider: GitHub Gist (' + config.gistId + ')'
+        : 'Relay: ' + ((config && config.relayUrl) || window.location.origin);
       panel.innerHTML =
         '<div class="sheet-handle"></div>' +
         '<div class="sheet-header">' +
@@ -718,8 +970,8 @@
         '  <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">×</button>' +
         '</div>' +
         '<div class="field-group">' +
-        '  <div class="field-label">Relay</div>' +
-        '  <div class="pairing-hint">' + esc(relayDisplay) + '\nOutbox queued: ' + outbox.length + '</div>' +
+        '  <div class="field-label">Connection</div>' +
+        '  <div class="pairing-hint">' + esc(syncDisplay) + '\nOutbox queued: ' + outbox.length + '</div>' +
         '</div>' +
         '<div class="field-group">' +
         '  <div class="field-label">Theme</div>' +
@@ -768,6 +1020,21 @@
       const next = resolveTheme(themePref) === 'dark' ? 'light' : 'dark';
       applyTheme(next);
       renderAll();
+    } else if (action === 'pair-tab') {
+      pairingTab = target.getAttribute('data-tab') === 'relay' ? 'relay' : 'github-gist';
+      pairingError = '';
+      renderMain();
+    } else if (action === 'install-pwa') {
+      if (deferredInstallPrompt) {
+        deferredInstallPrompt.prompt();
+        void deferredInstallPrompt.userChoice.finally(() => {
+          deferredInstallPrompt = null;
+          renderMain();
+        });
+      }
+    } else if (action === 'dismiss-install') {
+      installBannerDismissed = true;
+      renderMain();
     } else if (action === 'back-hub') {
       activeProjectId = null;
       renderAll();
@@ -798,33 +1065,43 @@
         completeTaskWithUndo(pid, task);
       }
     } else if (action === 'open-edit') {
+      e.stopPropagation();
       const pid = target.getAttribute('data-project-id');
       const tid = target.getAttribute('data-task-id');
       const proj = getMergedProjects().find((p) => p.projectId === pid);
       const task = proj && proj.board && proj.board.tasks.find((t) => t.id === tid);
       if (proj && task) {
-        activeSheet = {
-          kind: 'edit',
-          projectId: pid,
-          taskId: tid,
-          originalTitle: task.title,
-          originalDescription: task.description || '',
-          originalCategoryId: task.categoryId,
-          originalPriority: task.priority || 'normal',
-          title: task.title,
-          description: task.description || '',
-          categoryId: task.categoryId,
-          priority: task.priority || 'normal',
-          confirmDelete: false,
-        };
-        renderSheet();
+        openEditSheetForTask(pid, task);
       }
     } else if (action === 'close-sheet') {
       activeSheet = null;
       renderSheet();
+    } else if (action === 'sheet-type' && activeSheet) {
+      activeSheet.type = target.getAttribute('data-card-type') === 'question' ? 'question' : 'task';
+      activeSheet.typeUserChosen = true;
+      activeSheet.skipFocus = true;
+      if (activeSheet.kind === 'quick-add' && activeSheet.type === 'question') {
+        const proj = getMergedProjects().find((p) => p.projectId === activeSheet.projectId);
+        const qCat =
+          proj && proj.board && Array.isArray(proj.board.categories)
+            ? proj.board.categories.find(isQuestionsCategoryObj)
+            : null;
+        if (qCat) activeSheet.categoryId = qCat.id;
+      }
+      renderSheet();
     } else if (action === 'sheet-cat' && activeSheet) {
       activeSheet.categoryId = target.getAttribute('data-cat-id');
       activeSheet.skipFocus = true;
+      if (activeSheet.kind === 'quick-add' && !activeSheet.typeUserChosen) {
+        const proj = getMergedProjects().find((p) => p.projectId === activeSheet.projectId);
+        const cat =
+          proj && proj.board && Array.isArray(proj.board.categories)
+            ? proj.board.categories.find((c) => c.id === activeSheet.categoryId)
+            : null;
+        if (cat) {
+          activeSheet.type = isQuestionsCategoryObj(cat) ? 'question' : 'task';
+        }
+      }
       renderSheet();
     } else if (action === 'sheet-prio' && activeSheet) {
       activeSheet.priority = target.getAttribute('data-prio');
@@ -862,8 +1139,21 @@
       void flushOutboxAndSync(false);
     } else if (action === 'copy-pair-url') {
       if (config) {
-        const base = config.relayUrl || window.location.origin;
-        const url = base + '/#pair=' + encodeURIComponent(config.token);
+        let url;
+        if (config.provider === 'github-gist') {
+          const base = window.location.origin + window.location.pathname.replace(/\/+$/, '');
+          const parts = [
+            'pair-gh=' + encodeURIComponent(config.token),
+            'gist=' + encodeURIComponent(config.gistId),
+          ];
+          if (config.apiBaseUrl) {
+            parts.push('api=' + encodeURIComponent(config.apiBaseUrl));
+          }
+          url = base + '/#' + parts.join('&');
+        } else {
+          const base = config.relayUrl || window.location.origin;
+          url = base + '/#pair=' + encodeURIComponent(config.token);
+        }
         if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
           navigator.clipboard.writeText(url).then(
             () => showToast('Pairing link copied', null, null, 2500),
@@ -901,22 +1191,35 @@
         restored.focus();
         if (typeof cursor === 'number') restored.setSelectionRange(cursor, cursor);
       }
+    } else if (el.id === 'pair-url') {
+      pairingDraft.url = el.value;
+    } else if (el.id === 'pair-token' || el.id === 'pair-gh-token') {
+      pairingDraft.token = el.value;
+    } else if (el.id === 'pair-gh-gist') {
+      pairingDraft.gistId = el.value;
     } else if (activeSheet && activeSheet.kind === 'quick-add') {
       if (el.id === 'qa-title') activeSheet.title = el.value;
       if (el.id === 'qa-desc') activeSheet.description = el.value;
     } else if (activeSheet && activeSheet.kind === 'edit') {
       if (el.id === 'ed-title') activeSheet.title = el.value;
       if (el.id === 'ed-desc') activeSheet.description = el.value;
+      if (el.id === 'ed-answer') activeSheet.answer = el.value;
     }
   });
 
   document.addEventListener('change', (e) => {
     const el = e.target;
-    if (el && el.id === 'qa-project' && activeSheet && activeSheet.kind === 'quick-add') {
+    if (!el) return;
+    if (el.id === 'qa-project' && activeSheet && activeSheet.kind === 'quick-add') {
       activeSheet.projectId = el.value;
       activeSheet.categoryId = activeCategoryByProject[el.value] || '';
+      activeSheet.relatedTaskId = '';
       activeSheet.skipFocus = true;
       renderSheet();
+    } else if (el.id === 'qa-related' && activeSheet && activeSheet.kind === 'quick-add') {
+      activeSheet.relatedTaskId = el.value;
+    } else if (el.id === 'ed-related' && activeSheet && activeSheet.kind === 'edit') {
+      activeSheet.relatedTaskId = el.value;
     }
   });
 
@@ -926,27 +1229,63 @@
 
     if (form.id === 'pairing-form') {
       e.preventDefault();
-      const urlInput = document.getElementById('pair-url');
-      const tokInput = document.getElementById('pair-token');
-      const relayUrl = normalizeRelayUrlInput(urlInput ? urlInput.value : '');
-      const token = tokInput ? tokInput.value.trim() : '';
-      if (!token) {
-        pairingError = 'Token is required.';
-        renderMain();
-        return;
+      let candidateCfg;
+      if (pairingTab === 'github-gist') {
+        const tokInput = document.getElementById('pair-gh-token');
+        const gistInput = document.getElementById('pair-gh-gist');
+        const token = tokInput ? tokInput.value.trim() : '';
+        const gistId = gistInput ? gistInput.value.trim() : '';
+        if (!token || !gistId) {
+          pairingError = 'Both GitHub token and Gist ID are required.';
+          renderMain();
+          return;
+        }
+        candidateCfg = {
+          provider: 'github-gist',
+          relayUrl: '',
+          token,
+          gistId,
+          apiBaseUrl: '',
+        };
+      } else {
+        const urlInput = document.getElementById('pair-url');
+        const tokInput = document.getElementById('pair-token');
+        const relayUrl = normalizeRelayUrlInput(urlInput ? urlInput.value : '');
+        const token = tokInput ? tokInput.value.trim() : '';
+        if (!token) {
+          pairingError = 'Token is required.';
+          renderMain();
+          return;
+        }
+        candidateCfg = {
+          provider: 'relay',
+          relayUrl,
+          token,
+          gistId: '',
+          apiBaseUrl: '',
+        };
       }
+
       pairingError = '';
-      const client = new MobileRelayClient(relayUrl, token);
+      const client = getClient(candidateCfg);
       try {
         const freshState = await client.fetchState();
-        config = store.saveConfig({ relayUrl, token });
+        config = store.saveConfig(candidateCfg);
         cachedState = freshState;
         store.saveCachedState(freshState);
         isOnline = true;
         renderAll();
-        showToast('Connected to relay', null, null, 2500);
+        showToast(
+          candidateCfg.provider === 'github-gist' ? 'Connected to GitHub Gist' : 'Connected to relay',
+          null,
+          null,
+          2500
+        );
       } catch (err) {
-        pairingError = err && err.status === 401 ? 'Invalid token (401 Unauthorized).' : 'Could not reach relay: ' + (err && err.message ? err.message : 'Network error');
+        pairingError =
+          err && err.status === 401
+            ? 'Invalid token (401 Unauthorized).'
+            : 'Could not connect: ' + (err && err.message ? err.message : 'Network error');
         renderMain();
       }
     } else if (form.id === 'quick-add-form' && activeSheet && activeSheet.kind === 'quick-add') {
@@ -960,9 +1299,10 @@
       if (!proj) return;
 
       const catObj =
-        (proj.board && proj.board.categories || []).find((c) => c.id === activeSheet.categoryId) ||
+        ((proj.board && proj.board.categories) || []).find((c) => c.id === activeSheet.categoryId) ||
         (proj.board && proj.board.categories && proj.board.categories[0]);
 
+      const cardType = activeSheet.type === 'question' ? 'question' : 'task';
       const op = {
         opId: generateOpId(),
         projectId: proj.projectId,
@@ -970,11 +1310,15 @@
         createdAt: new Date().toISOString(),
         payload: {
           tempId: generateTempTaskId(),
+          type: cardType,
           title: parsed.title,
           categoryId: catObj ? catObj.id : undefined,
           categoryName: catObj ? catObj.name : undefined,
           priority: parsed.priority,
           description: (activeSheet.description || '').trim(),
+          ...(cardType === 'question' && activeSheet.relatedTaskId
+            ? { relatedTaskId: activeSheet.relatedTaskId }
+            : {}),
         },
       };
 
@@ -1003,15 +1347,33 @@
       }
       if (activeSheet.categoryId !== activeSheet.originalCategoryId) {
         const proj = getMergedProjects().find((p) => p.projectId === activeSheet.projectId);
-        const catObj = (proj && proj.board && proj.board.categories || []).find(
+        const catObj = ((proj && proj.board && proj.board.categories) || []).find(
           (c) => c.id === activeSheet.categoryId
         );
         payload.categoryId = activeSheet.categoryId;
         if (catObj) payload.categoryName = catObj.name;
         changed = true;
       }
+      const nextType = activeSheet.type === 'question' ? 'question' : 'task';
+      if (nextType !== activeSheet.originalType) {
+        payload.type = nextType;
+        changed = true;
+      }
+      if (nextType === 'question') {
+        const nextAnswer = (activeSheet.answer || '').trim();
+        if (nextAnswer !== (activeSheet.originalAnswer || '').trim()) {
+          payload.answer = nextAnswer;
+          changed = true;
+        }
+        const nextRelated = (activeSheet.relatedTaskId || '').trim();
+        if (nextRelated !== (activeSheet.originalRelatedTaskId || '').trim()) {
+          payload.relatedTaskId = nextRelated || null;
+          changed = true;
+        }
+      }
 
       const targetProjId = activeSheet.projectId;
+      const wasQuestion = nextType === 'question';
       activeSheet = null;
       renderSheet();
       if (!changed) return;
@@ -1024,7 +1386,7 @@
         payload,
       };
       void enqueueOp(op);
-      showToast('Task updated', null, null, 2200);
+      showToast(wasQuestion ? 'Question updated' : 'Task updated', null, null, 2200);
     }
   });
 
@@ -1042,10 +1404,16 @@
         activeCategoryByProject[proj.projectId] ||
         (proj.board && proj.board.categories && proj.board.categories[0] && proj.board.categories[0].id) ||
         '';
+      const defaultCat =
+        (proj.board && proj.board.categories && proj.board.categories.find((c) => c.id === defaultCatId)) ||
+        null;
       activeSheet = {
         kind: 'quick-add',
         projectId: proj.projectId,
         categoryId: defaultCatId,
+        type: isQuestionsCategoryObj(defaultCat) ? 'question' : 'task',
+        typeUserChosen: false,
+        relatedTaskId: '',
         title: '',
         priority: 'normal',
         description: '',
@@ -1054,7 +1422,7 @@
     });
   }
 
-  /* Swipe-right to complete on task cards */
+  /* Swipe-right to complete on task cards (or open Answer sheet for unanswered questions) */
   let swipeState = null;
   document.addEventListener(
     'touchstart',
@@ -1113,6 +1481,12 @@
       const proj = getMergedProjects().find((p) => p.projectId === pid);
       const task = proj && proj.board && proj.board.tasks.find((t) => t.id === tid);
       if (task) {
+        if (task.type === 'question' && !(task.answer || '').trim()) {
+          card.style.transform = '';
+          wrap.classList.remove('swiping');
+          openEditSheetForTask(pid, task);
+          return;
+        }
         completeTaskWithUndo(pid, task);
         return;
       }
@@ -1129,7 +1503,19 @@
     swipeState = null;
   });
 
-  /* Connectivity & Lifecycle */
+  /* Connectivity, Install Prompt & Lifecycle */
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    if (config && !activeProjectId) {
+      renderMain();
+    }
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    renderMain();
+  });
+
   window.addEventListener('online', () => {
     isOnline = true;
     void flushOutboxAndSync(true);
@@ -1165,12 +1551,46 @@
       }
     }
 
-    const pairToken = extractPairTokenFromHash(window.location.hash);
-    if (pairToken) {
+    const pairInfo = extractPairingFromHash(window.location.hash);
+    if (pairInfo) {
       if (window.history && typeof window.history.replaceState === 'function') {
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
       }
-      config = store.saveConfig({ relayUrl: '', token: pairToken });
+      const candidate = {
+        provider: pairInfo.provider,
+        relayUrl: pairInfo.relayUrl || '',
+        token: pairInfo.token,
+        gistId: pairInfo.gistId || '',
+        apiBaseUrl: pairInfo.apiBaseUrl || '',
+      };
+      renderAll();
+      try {
+        const client = getClient(candidate);
+        const freshState = await client.fetchState();
+        config = store.saveConfig(candidate);
+        cachedState = freshState;
+        store.saveCachedState(freshState);
+        isOnline = true;
+        pairingError = '';
+        renderAll();
+        showToast('Paired successfully!', null, null, 2500);
+        if (store.getOutbox().length > 0) {
+          await flushOutboxAndSync(true);
+        }
+      } catch (err) {
+        pairingTab = pairInfo.provider === 'github-gist' ? 'github-gist' : 'relay';
+        pairingDraft = {
+          url: pairInfo.relayUrl || '',
+          token: pairInfo.token || '',
+          gistId: pairInfo.gistId || '',
+        };
+        pairingError =
+          err && err.status === 401
+            ? 'Pairing token was rejected (401 Unauthorized). Please generate a fresh QR link.'
+            : 'Could not verify pairing: ' + (err && err.message ? err.message : 'Network error');
+        renderAll();
+      }
+      return;
     }
 
     renderAll();

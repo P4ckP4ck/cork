@@ -326,7 +326,6 @@ describe('cork core test suite', () => {
         loader: 'ts',
       },
       bundle: true,
-      packages: 'external',
       format: 'esm',
       platform: 'node',
       outfile: bundlePath,

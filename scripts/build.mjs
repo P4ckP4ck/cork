@@ -150,6 +150,7 @@ async function build() {
     'src/ui/scripts/state.js',
     'src/ui/scripts/render.js',
     'src/ui/scripts/interactions.js',
+    'src/ui/scripts/sync-wizard.js',
     'src/ui/scripts/main.js',
   ]);
 
@@ -208,6 +209,43 @@ async function build() {
   fs.writeFileSync(path.join(distDir, 'mobile-sw.js'), mobileSw, 'utf-8');
   fs.writeFileSync(path.join(distDir, 'icon-192.png'), icon192);
   fs.writeFileSync(path.join(distDir, 'icon-512.png'), icon512);
+
+  // Static GitHub Pages bundle for zero-server Mobile PWA hosting
+  const pagesDir = path.join(distDir, 'mobile-pages');
+  fs.mkdirSync(pagesDir, { recursive: true });
+  const pagesManifest = JSON.stringify(
+    {
+      name: 'cork',
+      short_name: 'cork',
+      description: 'Local-first Kanban board & agent backlog mobile companion',
+      start_url: './',
+      scope: './',
+      display: 'standalone',
+      background_color: '#f6f7f9',
+      theme_color: '#5e6ad2',
+      icons: [
+        { src: './icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
+        { src: './icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
+        { src: './icon.svg', sizes: 'any', type: 'image/svg+xml' },
+      ],
+    },
+    null,
+    2
+  );
+  const pagesIconSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" rx="8" fill="#5e6ad2"/>
+  <rect x="6" y="7" width="5.5" height="18" rx="1.8" fill="#fff"/>
+  <rect x="13.25" y="7" width="5.5" height="12.5" rx="1.8" fill="#fff" opacity="0.88"/>
+  <rect x="20.5" y="7" width="5.5" height="15.5" rx="1.8" fill="#fff" opacity="0.76"/>
+</svg>
+`;
+  fs.writeFileSync(path.join(pagesDir, 'index.html'), assembledMobileHtml, 'utf-8');
+  fs.writeFileSync(path.join(pagesDir, 'sw.js'), mobileSw, 'utf-8');
+  fs.writeFileSync(path.join(pagesDir, 'manifest.json'), pagesManifest, 'utf-8');
+  fs.writeFileSync(path.join(pagesDir, 'icon.svg'), pagesIconSvg, 'utf-8');
+  fs.writeFileSync(path.join(pagesDir, 'icon-192.png'), icon192);
+  fs.writeFileSync(path.join(pagesDir, 'icon-512.png'), icon512);
+  fs.writeFileSync(path.join(pagesDir, '.nojekyll'), '', 'utf-8');
 
   const cliOutfile = path.join(distDir, 'cli.js');
   await esbuild.build({

@@ -415,6 +415,11 @@ html, body {
   color: var(--amber);
 }
 
+.badge-question {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
 .project-card-cats {
   display: flex;
   flex-wrap: wrap;
@@ -636,6 +641,135 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+.meta-pill.question-waiting {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
+.meta-pill.question-answered {
+  background: var(--low-bg);
+  color: var(--low);
+}
+
+.task-card.is-question {
+  border-color: rgba(217, 119, 6, 0.38);
+}
+
+.task-card.is-question::before {
+  background: var(--amber);
+}
+
+.task-card.is-question.is-answered::before {
+  background: var(--low);
+}
+
+.task-question-btn {
+  width: 24px;
+  height: 24px;
+  margin-top: 1px;
+  border-radius: 50%;
+  border: 2px solid var(--amber);
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 13px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.task-answer-preview {
+  font-size: 13px;
+  color: var(--low);
+  background: var(--low-bg);
+  padding: 6px 9px;
+  border-radius: 8px;
+  word-break: break-word;
+}
+
+.install-banner {
+  margin: 0 16px 6px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(94, 106, 210, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.install-banner-text {
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.install-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.install-banner-btn {
+  border: none;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 11px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.install-banner-close {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+
+.field-hint {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.pairing-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: var(--bg);
+  padding: 4px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+}
+
+.pairing-tab {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.pairing-tab.active {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: var(--shadow-sm);
 }
 
 /* Empty State & Pairing Gate */

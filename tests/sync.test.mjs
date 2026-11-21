@@ -1,6 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -18,6 +19,7 @@ const repoRoot = path.resolve(__dirname, '..');
 let tempRoot = '';
 let tempCorkHome = '';
 let prevCorkHome;
+let prevOfflineDetect;
 
 let BoardStorage;
 let registerProject;
@@ -27,14 +29,21 @@ let ensureProjectId;
 let startServer;
 let startRelayServer;
 let RelayClient;
+let GitHubGistClient;
 let applyOperationsLocally;
+let buildConfigPairingUrl;
 let clearSyncConfig;
+let detectSyncEnvironment;
+let parseSyncSetupInput;
 let readSyncConfig;
 let readSyncState;
+let setupGitHubSync;
 let setupSync;
 let syncAllProjects;
 let syncProject;
 let writeSyncState;
+let renderQrSvg;
+let renderQrTerminal;
 
 function createTempDir(prefix) {
   return fs.mkdtempSync(path.join(tempRoot, prefix));
@@ -87,7 +96,7 @@ function loadMobileSyncVm() {
       setItem: (k, v) => storageMap.set(k, String(v)),
       removeItem: (k) => storageMap.delete(k),
     },
-    fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+    fetch: globalThis.fetch,
   });
 
   vm.runInContext(
@@ -96,13 +105,142 @@ function loadMobileSyncVm() {
       mergeSnapshotWithOps,
       parseQuickPriority,
       extractPairTokenFromHash,
+      extractPairingFromHash,
       formatRelativeTime,
       normalizeRelayUrlInput,
       createMobileSyncStore,
+      MobileRelayClient,
+      MobileGitHubGistClient,
     };`,
     context
   );
   return context.__mobileExports;
+}
+
+async function startMockGitHubApi() {
+  const gists = new Map();
+  let gistSeq = 1000;
+  const tokens = new Map([
+    ['ghp_valid_token', { login: 'octocat', scopes: 'repo, gist' }],
+    ['ghp_no_scope', { login: 'octocat', scopes: 'repo' }],
+  ]);
+
+  const readJson = (req) =>
+    new Promise((resolve, reject) => {
+      let raw = '';
+      req.on('data', (c) => {
+        raw += c;
+      });
+      req.on('end', () => {
+        try {
+          resolve(raw.trim() ? JSON.parse(raw) : {});
+        } catch (err) {
+          reject(err);
+        }
+      });
+      req.on('error', reject);
+    });
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = reqUrl.pathname;
+    const method = req.method || 'GET';
+
+    const auth = String(req.headers.authorization || '');
+    const m = auth.match(/^Bearer\s+(.+)$/i);
+    const token = m?.[1]?.trim();
+    const tokenMeta = token ? tokens.get(token) : null;
+    if (!tokenMeta) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'Bad credentials' }));
+      return;
+    }
+
+    const send = (status, data, extraHeaders = {}) => {
+      res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'X-OAuth-Scopes': tokenMeta.scopes,
+        ...extraHeaders,
+      });
+      res.end(JSON.stringify(data));
+    };
+
+    if (method === 'GET' && pathname === '/user') {
+      return send(200, { login: tokenMeta.login });
+    }
+
+    const hasGistScope = tokenMeta.scopes
+      .split(',')
+      .map((s) => s.trim())
+      .includes('gist');
+    if (!hasGistScope) {
+      return send(403, { message: 'Missing gist scope' });
+    }
+
+    if (method === 'GET' && pathname === '/gists') {
+      return send(200, Array.from(gists.values()));
+    }
+
+    if (method === 'POST' && pathname === '/gists') {
+      const body = await readJson(req);
+      const id = `gist-${++gistSeq}`;
+      const files = {};
+      for (const [fname, obj] of Object.entries(body.files || {})) {
+        if (obj && typeof obj.content === 'string') {
+          files[fname] = { filename: fname, content: obj.content };
+        }
+      }
+      const created = {
+        id,
+        html_url: `https://gist.github.com/${tokenMeta.login}/${id}`,
+        description: body.description || '',
+        public: Boolean(body.public),
+        files,
+      };
+      gists.set(id, created);
+      return send(201, created);
+    }
+
+    if (pathname.startsWith('/gists/')) {
+      const id = decodeURIComponent(pathname.slice('/gists/'.length));
+      const gist = gists.get(id);
+      if (!gist) {
+        return send(404, { message: 'Not Found' });
+      }
+      if (method === 'GET') {
+        return send(200, gist);
+      }
+      if (method === 'PATCH') {
+        const body = await readJson(req);
+        for (const [fname, obj] of Object.entries(body.files || {})) {
+          if (obj && typeof obj.content === 'string') {
+            gist.files[fname] = { filename: fname, content: obj.content };
+          }
+        }
+        return send(200, gist);
+      }
+    }
+
+    send(404, { message: 'Not Found' });
+  });
+
+  const port = await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve(typeof addr === 'object' && addr ? addr.port : 0);
+    });
+  });
+
+  return {
+    url: `http://127.0.0.1:${port}`,
+    gists,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  };
 }
 
 describe('cork mobile PWA & sync test suite', () => {
@@ -112,7 +250,9 @@ describe('cork mobile PWA & sync test suite', () => {
     fs.mkdirSync(tempCorkHome, { recursive: true });
 
     prevCorkHome = process.env.CORK_HOME;
+    prevOfflineDetect = process.env.CORK_OFFLINE_DETECT;
     process.env.CORK_HOME = tempCorkHome;
+    process.env.CORK_OFFLINE_DETECT = '1';
 
     const distDir = path.join(repoRoot, 'dist');
     const mobileHtml = fs.readFileSync(path.join(distDir, 'mobile.html'), 'utf-8');
@@ -126,7 +266,8 @@ describe('cork mobile PWA & sync test suite', () => {
       "export { registerProject, unregisterProject, deriveProjectId, ensureProjectId } from './src/registry.ts';",
       "export { startServer } from './src/server.ts';",
       "export { startRelayServer } from './src/relay.ts';",
-      "export { RelayClient, applyOperationsLocally, clearSyncConfig, readSyncConfig, readSyncState, setupSync, syncAllProjects, syncProject, writeSyncState } from './src/sync.ts';",
+      "export { renderQrSvg, renderQrTerminal } from './src/qr.ts';",
+      "export { RelayClient, GitHubGistClient, applyOperationsLocally, buildConfigPairingUrl, clearSyncConfig, detectSyncEnvironment, parseSyncSetupInput, readSyncConfig, readSyncState, setupGitHubSync, setupSync, syncAllProjects, syncProject, writeSyncState } from './src/sync.ts';",
     ].join('\n');
 
     await esbuild.build({
@@ -136,7 +277,6 @@ describe('cork mobile PWA & sync test suite', () => {
         loader: 'ts',
       },
       bundle: true,
-      packages: 'external',
       format: 'esm',
       platform: 'node',
       outfile: bundlePath,
@@ -158,14 +298,21 @@ describe('cork mobile PWA & sync test suite', () => {
     startServer = mod.startServer;
     startRelayServer = mod.startRelayServer;
     RelayClient = mod.RelayClient;
+    GitHubGistClient = mod.GitHubGistClient;
     applyOperationsLocally = mod.applyOperationsLocally;
+    buildConfigPairingUrl = mod.buildConfigPairingUrl;
     clearSyncConfig = mod.clearSyncConfig;
+    detectSyncEnvironment = mod.detectSyncEnvironment;
+    parseSyncSetupInput = mod.parseSyncSetupInput;
     readSyncConfig = mod.readSyncConfig;
     readSyncState = mod.readSyncState;
+    setupGitHubSync = mod.setupGitHubSync;
     setupSync = mod.setupSync;
     syncAllProjects = mod.syncAllProjects;
     syncProject = mod.syncProject;
     writeSyncState = mod.writeSyncState;
+    renderQrSvg = mod.renderQrSvg;
+    renderQrTerminal = mod.renderQrTerminal;
   });
 
   after(() => {
@@ -173,6 +320,11 @@ describe('cork mobile PWA & sync test suite', () => {
       delete process.env.CORK_HOME;
     } else {
       process.env.CORK_HOME = prevCorkHome;
+    }
+    if (prevOfflineDetect === undefined) {
+      delete process.env.CORK_OFFLINE_DETECT;
+    } else {
+      process.env.CORK_OFFLINE_DETECT = prevOfflineDetect;
     }
 
     if (tempRoot && fs.existsSync(tempRoot)) {
@@ -736,5 +888,336 @@ describe('cork mobile PWA & sync test suite', () => {
     assert.equal(updatedTmp.title, 'Updated offline');
     assert.equal(updatedTmp.priority, 'high');
     assert.equal(updatedTmp.pendingSync, true);
+  });
+
+  it('Agent Questions sync end-to-end: ADD_TASK question, UPDATE_TASK answer/link, and mobile merge unansweredQuestionCount', async () => {
+    const projDir = createTempDir('q-sync-proj-');
+    const storage = new BoardStorage(projDir);
+    storage.ensureInitialized();
+    const baseTask = storage.addTask({ title: 'Implement auth redirect', category: 'Backlog' });
+    const qCard = storage.askQuestion({
+      title: 'Redirect to /app or /home?',
+      relatedTaskId: baseTask.id,
+      priority: 'high',
+    });
+
+    const mobile = loadMobileSyncVm();
+    const snapshot = {
+      projectId: 'q-sync-test',
+      projectName: 'q-sync',
+      syncedAt: '2026-11-21T12:00:00.000Z',
+      board: storage.readBoard(),
+    };
+
+    // Unanswered question counted before mobile reply
+    const beforeMerge = mobile.mergeSnapshotWithOps(snapshot, [], []);
+    assert.equal(beforeMerge.unansweredQuestionCount, 1);
+
+    // Mobile answers qCard and creates a new question card
+    const mobileOps = [
+      {
+        opId: 'op-q-ans',
+        projectId: 'q-sync-test',
+        type: 'UPDATE_TASK',
+        createdAt: '2026-11-21T12:01:00.000Z',
+        payload: { taskId: qCard.id, answer: 'Redirect to /app' },
+      },
+      {
+        opId: 'op-q-add',
+        projectId: 'q-sync-test',
+        type: 'ADD_TASK',
+        createdAt: '2026-11-21T12:02:00.000Z',
+        payload: {
+          tempId: 'tmp-q1',
+          type: 'question',
+          title: 'Use dark mode by default?',
+          priority: 'normal',
+          relatedTaskId: baseTask.id,
+        },
+      },
+    ];
+
+    const afterMerge = mobile.mergeSnapshotWithOps(snapshot, [], mobileOps);
+    assert.equal(afterMerge.unansweredQuestionCount, 1); // qCard answered, tmp-q1 unanswered
+    const mergedQ = afterMerge.board.tasks.find((t) => t.id === qCard.id);
+    assert.equal(mergedQ.answer, 'Redirect to /app');
+
+    // Apply locally via applyOperationsLocally
+    const projState = { projectId: 'q-sync-test', lastSyncedAt: '', appliedOpIds: [], tempIdMap: {} };
+    const outcome = applyOperationsLocally(storage, mobileOps, projState);
+    assert.equal(outcome.appliedCount, 2);
+    assert.equal(outcome.skippedCount, 0);
+
+    const updatedBoard = storage.readBoard();
+    const localQ = updatedBoard.tasks.find((t) => t.id === qCard.id);
+    const localAddedQ = updatedBoard.tasks.find((t) => t.id === projState.tempIdMap['tmp-q1']);
+    assert.equal(localQ.answer, 'Redirect to /app');
+    assert.equal(localAddedQ.type, 'question');
+    assert.equal(localAddedQ.relatedTaskId, baseTask.id);
+    assert.equal(localAddedQ.categoryId, 'cat-questions');
+  });
+
+  it('GitHub Gist sync provider: scope validation, create/reuse secret Gist, snapshot/ops separation, MobileGitHubGistClient, and hash pairing', async () => {
+    const mockGh = await startMockGitHubApi();
+    const projDir = createTempDir('gh-sync-proj-');
+    registerProject(projDir);
+    const storage = new BoardStorage(projDir);
+    storage.ensureInitialized();
+    const qTask = storage.askQuestion({ title: 'Should we use Gist?' });
+
+    try {
+      // Token without gist scope must fail clearly
+      await assert.rejects(
+        () => setupGitHubSync('ghp_no_scope', { apiBaseUrl: mockGh.url }),
+        /missing the "gist" scope/i
+      );
+
+      // Valid token creates one secret Gist
+      const firstSetup = await setupGitHubSync('ghp_valid_token', {
+        apiBaseUrl: mockGh.url,
+        pwaUrl: 'https://example.github.io/cork',
+      });
+      assert.equal(firstSetup.reusedExisting, false);
+      assert.equal(firstSetup.config.provider, 'github-gist');
+      assert.equal(firstSetup.config.githubUser, 'octocat');
+      assert.ok(firstSetup.config.gistId);
+      assert.equal(mockGh.gists.get(firstSetup.config.gistId).public, false);
+
+      // Hash pairing parser handles GitHub Gist URL & custom API
+      const mobile = loadMobileSyncVm();
+      const parsedHash = mobile.extractPairingFromHash(new URL(firstSetup.pairingUrl).hash);
+      assert.equal(parsedHash.provider, 'github-gist');
+      assert.equal(parsedHash.token, 'ghp_valid_token');
+      assert.equal(parsedHash.gistId, firstSetup.config.gistId);
+      assert.equal(parsedHash.apiBaseUrl, mockGh.url);
+
+      // Re-running setup reuses the existing secret Gist
+      const secondSetup = await setupGitHubSync('ghp_valid_token', {
+        apiBaseUrl: mockGh.url,
+        pwaUrl: 'https://example.github.io/cork',
+      });
+      assert.equal(secondSetup.reusedExisting, true);
+      assert.equal(secondSetup.config.gistId, firstSetup.config.gistId);
+      assert.equal(mockGh.gists.size, 1);
+
+      // Push initial snapshot
+      const allRes = await syncAllProjects();
+      assert.equal(allRes.errors.length, 0);
+      assert.equal(allRes.synced.some((s) => s.pushed), true);
+
+      // Mobile client reads snapshot & pushes ops (answer + retract test)
+      const mobileClient = new mobile.MobileGitHubGistClient(
+        'ghp_valid_token',
+        firstSetup.config.gistId,
+        mockGh.url
+      );
+      const mobileState1 = await mobileClient.fetchState();
+      assert.equal(mobileState1.projects.length, 1);
+      const { projectId } = ensureProjectId(projDir);
+
+      await mobileClient.pushOps([
+        {
+          opId: 'op-gh-1',
+          projectId,
+          type: 'UPDATE_TASK',
+          createdAt: '2026-11-21T13:00:00.000Z',
+          payload: { taskId: qTask.id, answer: 'Yes, secret Gist!' },
+        },
+        {
+          opId: 'op-gh-retract',
+          projectId,
+          type: 'ADD_TASK',
+          createdAt: '2026-11-21T13:01:00.000Z',
+          payload: { tempId: 'tmp-r', title: 'Should be retracted' },
+        },
+      ]);
+
+      await mobileClient.retractOp('op-gh-retract');
+      await assert.rejects(() => mobileClient.retractOp('op-does-not-exist'), (err) => err.status === 404);
+
+      // Pushing snapshot from PC must NOT overwrite pendingOps in cork-ops.json
+      await syncProject(projDir, { pushOnly: true });
+      const stateBeforePull = await mobileClient.fetchState();
+      assert.equal(stateBeforePull.pendingOps.length, 1);
+      assert.equal(stateBeforePull.pendingOps[0].opId, 'op-gh-1');
+
+      // Pull & ack op-gh-1, while verifying ackOps preserves unrelated ops
+      const gistClient = new GitHubGistClient('ghp_valid_token', firstSetup.config.gistId, mockGh.url);
+      await gistClient.pushOps([
+        {
+          opId: 'op-concurrent',
+          projectId: 'other-proj',
+          type: 'ADD_TASK',
+          createdAt: '2026-11-21T13:02:00.000Z',
+          payload: { tempId: 'tmp-c', title: 'Concurrent op' },
+        },
+      ]);
+
+      const pullRes = await syncProject(projDir);
+      assert.equal(pullRes.appliedCount, 1);
+      assert.equal(pullRes.ackedCount, 1);
+      assert.equal(storage.readBoard().tasks.find((t) => t.id === qTask.id)?.answer, 'Yes, secret Gist!');
+
+      const finalState = await gistClient.fetchState();
+      assert.equal(finalState.pendingOps.length, 1);
+      assert.equal(finalState.pendingOps[0].opId, 'op-concurrent');
+    } finally {
+      clearSyncConfig();
+      unregisterProject(projDir);
+      await mockGh.close();
+    }
+  });
+
+  it('Local QR generator renders valid SVG and terminal Unicode QR codes', () => {
+    const sampleUrl = 'https://p4ckp4ck.github.io/cork/#pair-gh=test_token&gist=gist123';
+    const svg = renderQrSvg(sampleUrl);
+    assert.ok(svg.startsWith('<svg '));
+    assert.ok(svg.includes('role="img"'));
+    assert.ok(svg.includes('fill="#ffffff"'));
+    assert.ok(svg.includes('fill="#111827"'));
+
+    const terminalQr = renderQrTerminal(sampleUrl);
+    const lines = terminalQr.split('\n');
+    assert.ok(lines.length > 8);
+    assert.ok(/[▀▄█]/.test(terminalQr));
+  });
+
+  it('Desktop sync wizard HTTP APIs: environment, setup (github & relay rawInput), pairing QR, config patch/delete, and /mobile preview', async () => {
+    const mockGh = await startMockGitHubApi();
+    const relayDataDir = createTempDir('wiz-relay-');
+    const relay = await startRelayServer({
+      port: 0,
+      dataDir: relayDataDir,
+      token: 'wiz-relay-secret',
+      quiet: true,
+    });
+    const projDir = createTempDir('wiz-proj-');
+    const storage = new BoardStorage(projDir);
+    storage.ensureInitialized();
+    storage.addTask({ title: 'Wizard test task' });
+
+    let srvHandle = null;
+    try {
+      srvHandle = await startServer(storage, { port: 0, shouldOpen: false });
+
+      // /mobile redirect + Mobile PWA preview
+      const redirRes = await fetch(`${srvHandle.url}/mobile`, { redirect: 'manual' });
+      assert.equal(redirRes.status, 302);
+      assert.equal(redirRes.headers.get('location'), '/mobile/');
+
+      const mobRes = await fetch(`${srvHandle.url}/mobile/`);
+      assert.equal(mobRes.status, 200);
+      assert.ok((await mobRes.text()).includes('cork · Mobile'));
+
+      // Environment detection
+      const envRes = await reqJson(`${srvHandle.url}/api/sync/environment`);
+      assert.equal(envRes.status, 200);
+      assert.ok(envRes.data.links.githubTokenUrl.includes('github.com/settings/tokens/new'));
+      assert.ok(envRes.data.suggestedToken.length >= 16);
+
+      // Parse & setup via rawInput CLI command string (relay)
+      const parsedCmd = parseSyncSetupInput(
+        `cork sync setup --url ${relay.url} --token wiz-relay-secret`
+      );
+      assert.equal(parsedCmd.provider, 'relay');
+      assert.equal(parsedCmd.relayUrl, relay.url);
+
+      const relaySetupRes = await reqJson(`${srvHandle.url}/api/sync/setup`, {
+        method: 'POST',
+        body: {
+          rawInput: `cork sync setup --url ${relay.url} --token wiz-relay-secret`,
+          autoSync: false,
+        },
+      });
+      assert.equal(relaySetupRes.status, 200);
+      assert.equal(relaySetupRes.data.ok, true);
+      assert.equal(relaySetupRes.data.provider, 'relay');
+      assert.ok(relaySetupRes.data.qrSvg.includes('<svg '));
+      assert.ok(relaySetupRes.data.previewUrl.startsWith('/mobile/#pair='));
+      assert.equal(relaySetupRes.data.config.token, undefined);
+
+      // Setup GitHub Gist via wizard API
+      const ghSetupRes = await reqJson(`${srvHandle.url}/api/sync/setup`, {
+        method: 'POST',
+        body: {
+          provider: 'github-gist',
+          token: 'ghp_valid_token',
+          apiBaseUrl: mockGh.url,
+          pwaUrl: 'https://example.github.io/cork',
+          autoSync: true,
+        },
+      });
+      assert.equal(ghSetupRes.status, 200);
+      assert.equal(ghSetupRes.data.ok, true);
+      assert.equal(ghSetupRes.data.provider, 'github-gist');
+      assert.ok(ghSetupRes.data.qrSvg.includes('<svg '));
+      assert.ok(ghSetupRes.data.pairingUrl.includes('#pair-gh='));
+
+      // GET /api/sync/pairing
+      const pairingRes = await reqJson(`${srvHandle.url}/api/sync/pairing`);
+      assert.equal(pairingRes.status, 200);
+      assert.equal(pairingRes.data.configured, true);
+      assert.equal(pairingRes.data.provider, 'github-gist');
+
+      // PATCH /api/sync/config
+      const patchRes = await reqJson(`${srvHandle.url}/api/sync/config`, {
+        method: 'PATCH',
+        body: { autoSync: false },
+      });
+      assert.equal(patchRes.status, 200);
+      assert.equal(patchRes.data.status.config.autoSync, false);
+
+      // DELETE /api/sync/config
+      const delRes = await reqJson(`${srvHandle.url}/api/sync/config`, { method: 'DELETE' });
+      assert.equal(delRes.status, 200);
+      assert.equal(delRes.data.removed, true);
+      assert.equal(readSyncConfig(), null);
+    } finally {
+      if (srvHandle) await srvHandle.close();
+      clearSyncConfig();
+      unregisterProject(projDir);
+      await relay.close();
+      await mockGh.close();
+    }
+  });
+
+  it('CLI round-trip: sync setup --github and sync qr --json', async () => {
+    const mockGh = await startMockGitHubApi();
+    const projDir = createTempDir('cli-gh-');
+    const storage = new BoardStorage(projDir);
+    storage.ensureInitialized();
+
+    const cliPath = path.join(repoRoot, 'dist', 'cli.js');
+    const env = {
+      ...process.env,
+      CORK_HOME: tempCorkHome,
+      CORK_GITHUB_API_URL: mockGh.url,
+    };
+
+    try {
+      const { stdout: setupOut } = await execFileAsync(
+        process.execPath,
+        [cliPath, 'sync', 'setup', '--github', '--token', 'ghp_valid_token', '--json'],
+        { cwd: projDir, env }
+      );
+      const setupJson = JSON.parse(setupOut);
+      assert.equal(setupJson.ok, true);
+      assert.equal(setupJson.provider, 'github-gist');
+      assert.ok(setupJson.pairingUrl.includes('#pair-gh=ghp_valid_token'));
+
+      const { stdout: qrOut } = await execFileAsync(
+        process.execPath,
+        [cliPath, 'sync', 'qr', '--json'],
+        { cwd: projDir, env }
+      );
+      const qrJson = JSON.parse(qrOut);
+      assert.equal(qrJson.ok, true);
+      assert.equal(qrJson.provider, 'github-gist');
+      assert.ok(qrJson.qrSvg.includes('<svg '));
+    } finally {
+      clearSyncConfig();
+      unregisterProject(projDir);
+      await mockGh.close();
+    }
   });
 });

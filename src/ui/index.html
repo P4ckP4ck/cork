@@ -46,6 +46,10 @@
         <span class="agent-status-dot" id="agent-status-dot"></span>
         <span>Agent setup</span>
       </button>
+      <button type="button" class="btn" id="sync-setup-btn" title="Set up Mobile PWA sync" onclick="openSyncModal()">
+        <span class="sync-status-dot" id="sync-status-dot"></span>
+        <span>Mobile sync</span>
+      </button>
       <button type="button" class="btn btn-icon" id="shortcuts-btn" title="Keyboard shortcuts (?)" onclick="openShortcutsModal()">
         <kbd>?</kbd>
       </button>
@@ -331,6 +335,17 @@
           <button type="button" class="btn btn-primary" id="agent-inject-btn" onclick="submitAgentInstructions()">Inject instructions</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Mobile Sync Wizard Modal -->
+  <div class="modal-backdrop" id="sync-modal" onclick="if(event.target===this) closeSyncModal()">
+    <div class="modal sync-modal" role="dialog" aria-modal="true" aria-labelledby="sync-modal-heading">
+      <div class="modal-head">
+        <h2 id="sync-modal-heading">Mobile Sync Setup</h2>
+        <button type="button" class="btn btn-icon" title="Close (Esc)" onclick="closeSyncModal()">×</button>
+      </div>
+      <div id="sync-modal-body" class="sync-modal-body"></div>
     </div>
   </div>
 

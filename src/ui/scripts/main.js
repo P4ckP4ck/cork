@@ -3,6 +3,7 @@ document.addEventListener('keydown', (e) => {
   const taskModalOpen = document.getElementById('task-modal').classList.contains('open');
   const shortcutsOpen = document.getElementById('shortcuts-modal').classList.contains('open');
   const agentModalOpen = document.getElementById('agent-modal').classList.contains('open');
+  const syncModalOpen = Boolean(document.getElementById('sync-modal')?.classList.contains('open'));
 
   if (e.key === 'Escape') {
     if (shortcutsOpen) {
@@ -11,6 +12,10 @@ document.addEventListener('keydown', (e) => {
     }
     if (agentModalOpen) {
       closeAgentModal();
+      return;
+    }
+    if (syncModalOpen) {
+      closeSyncModal();
       return;
     }
     if (taskModalOpen) {
@@ -47,7 +52,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (agentModalOpen) return;
+  if (agentModalOpen || syncModalOpen) return;
 
   const detailPane = document.getElementById('detail-pane');
   if (
@@ -205,5 +210,9 @@ if (projectListEl) {
   }
 
   connectEventSource();
-  await Promise.all([projectsPromise, loadAgentStatus()]);
+  await Promise.all([
+    projectsPromise,
+    loadAgentStatus(),
+    typeof loadSyncStatus === 'function' ? loadSyncStatus() : Promise.resolve(),
+  ]);
 })();

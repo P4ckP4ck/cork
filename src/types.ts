@@ -92,15 +92,19 @@ export interface AgentInjectResult {
   error?: string;
 }
 
+export type SyncProvider = 'relay' | 'github-gist';
 export type SyncOpType = 'ADD_TASK' | 'UPDATE_TASK' | 'COMPLETE_TASK' | 'DELETE_TASK';
 
 export interface AddTaskOpPayload {
   tempId: string;
   title: string;
+  type?: CardType;
   categoryId?: string;
   categoryName?: string;
   priority?: Priority;
   description?: string;
+  answer?: string;
+  relatedTaskId?: string;
 }
 
 export interface UpdateTaskOpPayload {
@@ -111,6 +115,9 @@ export interface UpdateTaskOpPayload {
   categoryId?: string;
   categoryName?: string;
   done?: boolean;
+  type?: CardType;
+  answer?: string;
+  relatedTaskId?: string | null;
 }
 
 export interface CompleteTaskOpPayload {
@@ -151,9 +158,14 @@ export interface RelayStateResponse {
 
 export interface SyncConfig {
   version: 1;
+  provider?: SyncProvider;
   relayUrl: string;
   token: string;
   autoSync: boolean;
+  gistId?: string;
+  githubUser?: string;
+  pwaUrl?: string;
+  apiBaseUrl?: string;
 }
 
 export interface ProjectSyncState {

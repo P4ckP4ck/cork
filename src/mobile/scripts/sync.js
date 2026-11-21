@@ -24,6 +24,40 @@ function extractPairTokenFromHash(hash) {
   return null;
 }
 
+function extractPairingFromHash(hash) {
+  if (typeof hash !== 'string' || !hash) return null;
+  const cleaned = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (!cleaned) return null;
+  const params = new URLSearchParams(cleaned);
+
+  const ghToken = params.get('pair-gh');
+  const gistId = params.get('gist');
+  if (ghToken && ghToken.trim() && gistId && gistId.trim()) {
+    const apiBase = params.get('api');
+    return {
+      provider: 'github-gist',
+      token: ghToken.trim(),
+      gistId: gistId.trim(),
+      apiBaseUrl: apiBase && apiBase.trim() ? normalizeRelayUrlInput(apiBase) : '',
+      relayUrl: '',
+    };
+  }
+
+  const pairToken = params.get('pair');
+  if (pairToken && pairToken.trim()) {
+    const urlParam = params.get('url');
+    return {
+      provider: 'relay',
+      token: pairToken.trim(),
+      relayUrl: urlParam && urlParam.trim() ? normalizeRelayUrlInput(urlParam) : '',
+      gistId: '',
+      apiBaseUrl: '',
+    };
+  }
+
+  return null;
+}
+
 function parseQuickPriority(rawTitle, fallbackPriority) {
   let priority =
     fallbackPriority === 'high' || fallbackPriority === 'low' || fallbackPriority === 'normal'
@@ -100,7 +134,11 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
     ? board.categories.map((c) => ({ ...c })).sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
     : [];
   let tasks = Array.isArray(board.tasks)
-    ? board.tasks.map((t) => ({ ...t, pendingSync: Boolean(t.pendingSync) }))
+    ? board.tasks.map((t) => ({
+        ...t,
+        type: t.type === 'question' ? 'question' : 'task',
+        pendingSync: Boolean(t.pendingSync),
+      }))
     : [];
 
   const dedupedById = new Map();
@@ -131,11 +169,29 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
       if (!title) continue;
       const newId =
         typeof payload.tempId === 'string' && payload.tempId ? payload.tempId : 'tmp-' + op.opId;
+      const cardType = payload.type === 'question' ? 'question' : 'task';
+      let defaultCatId = payload.categoryId;
+      let defaultCatName = payload.categoryName;
+      if (cardType === 'question' && !defaultCatId && !defaultCatName) {
+        const qCat = categories.find(
+          (c) =>
+            String(c.id || '').toLowerCase() === 'cat-questions' ||
+            String(c.name || '').trim().toLowerCase() === 'questions'
+        );
+        if (qCat) defaultCatId = qCat.id;
+      }
       const newTask = {
         id: newId,
-        categoryId: resolveSnapshotCategoryId(categories, payload.categoryId, payload.categoryName),
+        categoryId: resolveSnapshotCategoryId(categories, defaultCatId, defaultCatName),
+        type: cardType,
         title,
         description: typeof payload.description === 'string' ? payload.description : '',
+        ...(cardType === 'question'
+          ? { answer: typeof payload.answer === 'string' ? payload.answer.trim() : '' }
+          : {}),
+        ...(cardType === 'question' && typeof payload.relatedTaskId === 'string' && payload.relatedTaskId.trim()
+          ? { relatedTaskId: payload.relatedTaskId.trim() }
+          : {}),
         priority: normalizePriorityValue(payload.priority) || 'normal',
         done: false,
         createdBy: 'human',
@@ -171,6 +227,26 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
       if (typeof payload.done === 'boolean') {
         task.done = payload.done;
       }
+      if (payload.type === 'question' || payload.type === 'task') {
+        task.type = payload.type;
+        if (task.type === 'question') {
+          task.answer = typeof task.answer === 'string' ? task.answer : '';
+        } else {
+          delete task.answer;
+          delete task.relatedTaskId;
+        }
+      }
+      if (typeof payload.answer === 'string' && task.type === 'question') {
+        task.answer = payload.answer.trim();
+      }
+      if (payload.relatedTaskId !== undefined && task.type === 'question') {
+        const rel = typeof payload.relatedTaskId === 'string' ? payload.relatedTaskId.trim() : '';
+        if (!rel || rel === task.id) {
+          delete task.relatedTaskId;
+        } else {
+          task.relatedTaskId = rel;
+        }
+      }
       task.updatedAt = op.createdAt || task.updatedAt;
       task.pendingSync = true;
       task.pendingOpId = op.opId;
@@ -194,6 +270,9 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
 
   const openTasks = tasks.filter((t) => !t.done);
   const highCount = openTasks.filter((t) => t.priority === 'high').length;
+  const unansweredQuestionCount = openTasks.filter(
+    (t) => t.type === 'question' && !(t.answer || '').trim()
+  ).length;
 
   return {
     ...snapshot,
@@ -205,6 +284,7 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
     pendingCount: ops.length,
     openCount: openTasks.length,
     highCount,
+    unansweredQuestionCount,
   };
 }
 
@@ -235,15 +315,25 @@ function createMobileSyncStore(storageObj) {
     getConfig() {
       const cfg = readJson(MOBILE_CONFIG_KEY, null);
       if (!cfg || typeof cfg.token !== 'string' || !cfg.token.trim()) return null;
+      const provider = cfg.provider === 'github-gist' ? 'github-gist' : 'relay';
+      const gistId = typeof cfg.gistId === 'string' ? cfg.gistId.trim() : '';
+      if (provider === 'github-gist' && !gistId) return null;
       return {
+        provider,
         relayUrl: normalizeRelayUrlInput(cfg.relayUrl || ''),
         token: cfg.token.trim(),
+        gistId,
+        apiBaseUrl: normalizeRelayUrlInput(cfg.apiBaseUrl || ''),
       };
     },
     saveConfig(config) {
+      const provider = config.provider === 'github-gist' ? 'github-gist' : 'relay';
       const clean = {
+        provider,
         relayUrl: normalizeRelayUrlInput(config.relayUrl || ''),
         token: String(config.token || '').trim(),
+        gistId: typeof config.gistId === 'string' ? config.gistId.trim() : '',
+        apiBaseUrl: normalizeRelayUrlInput(config.apiBaseUrl || ''),
       };
       writeJson(MOBILE_CONFIG_KEY, clean);
       return clean;
@@ -323,6 +413,7 @@ class MobileRelayClient {
     const res = await fetch(this.buildUrl(apiPath), {
       method,
       headers,
+      cache: 'no-store',
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();
@@ -356,5 +447,154 @@ class MobileRelayClient {
 
   retractOp(opId) {
     return this.request('DELETE', '/api/ops/' + encodeURIComponent(opId));
+  }
+}
+
+class MobileGitHubGistClient {
+  constructor(token, gistId, apiBaseUrl) {
+    this.token = String(token || '').trim();
+    this.gistId = String(gistId || '').trim();
+    this.apiBaseUrl = normalizeRelayUrlInput(apiBaseUrl || '') || 'https://api.github.com';
+  }
+
+  headers(hasBody) {
+    const h = {
+      Authorization: 'Bearer ' + this.token,
+      Accept: 'application/vnd.github+json',
+    };
+    if (hasBody) {
+      h['Content-Type'] = 'application/json';
+    }
+    return h;
+  }
+
+  async request(method, route, body) {
+    const res = await fetch(this.apiBaseUrl + route, {
+      method,
+      headers: this.headers(body !== undefined),
+      cache: 'no-store',
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let parsed = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (!res.ok) {
+      const errMsg =
+        parsed && typeof parsed === 'object' && typeof parsed.message === 'string'
+          ? parsed.message
+          : 'GitHub HTTP ' + res.status;
+      const err = new Error(errMsg);
+      err.status = res.status;
+      throw err;
+    }
+    return parsed;
+  }
+
+  async readGistFile(fileObj) {
+    if (!fileObj) return null;
+    if (fileObj.truncated && fileObj.raw_url) {
+      const res = await fetch(fileObj.raw_url, {
+        headers: this.headers(false),
+        cache: 'no-store',
+      });
+      if (!res.ok) {
+        const err = new Error('GitHub raw fetch failed (' + res.status + ')');
+        err.status = res.status;
+        throw err;
+      }
+      return await res.text();
+    }
+    return typeof fileObj.content === 'string' ? fileObj.content : null;
+  }
+
+  parseSnapshots(raw) {
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed.projects === 'object' && !Array.isArray(parsed.projects)
+        ? parsed.projects
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  parseOps(raw) {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed && parsed.pendingOps) ? parsed.pendingOps : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async fetchState() {
+    const gist = await this.request('GET', '/gists/' + encodeURIComponent(this.gistId));
+    const files = (gist && gist.files) || {};
+    const [snapsRaw, opsRaw] = await Promise.all([
+      this.readGistFile(files['cork-snapshots.json']),
+      this.readGistFile(files['cork-ops.json']),
+    ]);
+    const projectsMap = this.parseSnapshots(snapsRaw);
+    const pendingOps = this.parseOps(opsRaw);
+    return {
+      projects: Object.values(projectsMap),
+      pendingOps,
+      serverTime: new Date().toISOString(),
+    };
+  }
+
+  async pushOps(ops) {
+    if (!Array.isArray(ops) || ops.length === 0) return { ok: true, accepted: 0 };
+    const gist = await this.request('GET', '/gists/' + encodeURIComponent(this.gistId));
+    const files = (gist && gist.files) || {};
+    const opsRaw = await this.readGistFile(files['cork-ops.json']);
+    const pendingOps = this.parseOps(opsRaw);
+    const seen = new Set(pendingOps.map((o) => o && o.opId));
+    let accepted = 0;
+    for (const op of ops) {
+      if (!op || !op.opId || seen.has(op.opId)) continue;
+      seen.add(op.opId);
+      pendingOps.push(op);
+      accepted++;
+    }
+    if (accepted > 0) {
+      await this.request('PATCH', '/gists/' + encodeURIComponent(this.gistId), {
+        files: {
+          'cork-ops.json': {
+            content: JSON.stringify({ version: 1, pendingOps }, null, 2),
+          },
+        },
+      });
+    }
+    return { ok: true, accepted };
+  }
+
+  async retractOp(opId) {
+    const gist = await this.request('GET', '/gists/' + encodeURIComponent(this.gistId));
+    const files = (gist && gist.files) || {};
+    const opsRaw = await this.readGistFile(files['cork-ops.json']);
+    const pendingOps = this.parseOps(opsRaw);
+    const nextOps = pendingOps.filter((o) => o && o.opId !== opId);
+    if (nextOps.length === pendingOps.length) {
+      const err = new Error('Operation not found');
+      err.status = 404;
+      throw err;
+    }
+    await this.request('PATCH', '/gists/' + encodeURIComponent(this.gistId), {
+      files: {
+        'cork-ops.json': {
+          content: JSON.stringify({ version: 1, pendingOps: nextOps }, null, 2),
+        },
+      },
+    });
+    return { ok: true, opId };
   }
 }

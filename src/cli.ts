@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import {
   getAgentInstructionStatus,
   injectAgentInstructions,
 } from './agent-instructions.js';
+import { renderQrSvg, renderQrTerminal } from './qr.js';
 import { normalizeProjectPath, probeRunningServer, registerProject } from './registry.js';
 import { startRelayServer } from './relay.js';
 import { openBrowser, startServer } from './server.js';
 import { BoardStorage } from './storage.js';
 import {
+  DEFAULT_GITHUB_PWA_URL,
+  buildConfigPairingUrl,
   clearSyncConfig,
+  detectSyncEnvironment,
   getSyncStatus,
+  readSyncConfig,
+  setupGitHubSync,
   setupSync,
   syncAllProjects,
   syncProject,
@@ -33,6 +40,8 @@ const BOOLEAN_FLAGS = new Set([
   'push-only',
   'pull-only',
   'no-auto-sync',
+  'github',
+  'no-qr',
 ]);
 
 function parseArgs(argv: string[]) {
@@ -163,6 +172,82 @@ async function runSyncCommand(
   console.log(formatSyncProjectResult(result));
   for (const w of result.warnings) {
     console.warn(`  ! ${w}`);
+  }
+}
+
+function printPairingQrBlock(pairingUrl: string, noQr: boolean): void {
+  console.log(`\nMobile pairing URL (open on phone):\n  ${pairingUrl}`);
+  if (!noQr) {
+    console.log('\nScan this QR code with your phone camera:');
+    console.log(renderQrTerminal(pairingUrl));
+  }
+  console.log('  Android Chrome: open link -> Install App (or menu -> Add to home screen)');
+  console.log('  iPhone Safari:  open link -> Share -> Add to Home Screen');
+}
+
+async function runSyncWizardCli(autoSync: boolean, noQr: boolean): Promise<void> {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    console.log('\ncork Mobile Sync Guided Setup\n');
+    const env = await detectSyncEnvironment();
+    const tsHint = env.tailscale.httpsUrl ? ` (detected: ${env.tailscale.httpsUrl})` : '';
+
+    console.log('Choose a sync method:');
+    console.log('  [1] GitHub Gist (Recommended — Zero Server, works when PC is off)');
+    console.log(`  [2] Tailscale + Built-in Relay (Private & Direct)${tsHint}`);
+    console.log('  [3] Existing Relay / Cloudflare Workers / Docker');
+
+    const choiceRaw = (await rl.question('\nSelect [1-3] (default 1): ')).trim() || '1';
+
+    let pairingUrl = '';
+    if (choiceRaw === '1') {
+      console.log('\nStep 1: Create a GitHub token with the "gist" permission:');
+      console.log(`  ${env.links.githubTokenUrl}`);
+      const token = (await rl.question('\nPaste GitHub token: ')).trim();
+      if (!token) {
+        console.error('Error: Token is required.');
+        process.exit(1);
+      }
+      const gistId = (await rl.question('Existing Gist ID (optional, press Enter to auto-create): ')).trim();
+      const pwaUrlInput = (
+        await rl.question(`Mobile App URL (default ${DEFAULT_GITHUB_PWA_URL}): `)
+      ).trim();
+
+      const res = await setupGitHubSync(token, {
+        gistId: gistId || undefined,
+        pwaUrl: pwaUrlInput || undefined,
+        autoSync,
+      });
+      pairingUrl = res.pairingUrl;
+      console.log(`\nConnected to GitHub Gist (${res.gistUrl})`);
+    } else {
+      if (choiceRaw === '2') {
+        if (env.tailscale.httpsUrl) {
+          console.log(`\nDetected Tailscale HTTPS URL: ${env.tailscale.httpsUrl}`);
+        } else {
+          console.log(`\nTailscale download: ${env.links.tailscaleDownloadUrl}`);
+          console.log(`Enable HTTPS in DNS: ${env.links.tailscaleDnsUrl}`);
+        }
+        console.log('Make sure your relay is running (e.g. `cork relay --port 4180` + `tailscale serve --bg 4180`).');
+      }
+      const defaultUrl = choiceRaw === '2' && env.tailscale.httpsUrl ? env.tailscale.httpsUrl : '';
+      const urlPrompt = defaultUrl ? `Relay HTTPS URL (default ${defaultUrl}): ` : 'Relay HTTPS URL: ';
+      const relayUrl = (await rl.question(`\n${urlPrompt}`)).trim() || defaultUrl;
+      const token = (await rl.question('Relay Bearer Token: ')).trim();
+      if (!relayUrl || !token) {
+        console.error('Error: Both Relay URL and Token are required.');
+        process.exit(1);
+      }
+      const res = await setupSync(relayUrl, token, autoSync);
+      pairingUrl = res.pairingUrl;
+      console.log(`\nConnected to cork relay: ${res.config.relayUrl}`);
+    }
+
+    const syncRes = await syncAllProjects();
+    console.log(`Synced ${syncRes.synced.length} project(s).`);
+    printPairingQrBlock(pairingUrl, noQr);
+  } finally {
+    rl.close();
   }
 }
 
@@ -571,21 +656,102 @@ async function main() {
 
     case 'sync': {
       const sub = positional[1];
-      if (sub === 'setup' || sub === 'login') {
-        const url = getFlag(flags, 'url', 'u') || positional[2];
-        const token = getFlag(flags, 'token', 't') || positional[3];
-        if (!url || !token) {
+      const noQr = Boolean(flags['no-qr']);
+      if (sub === 'wizard') {
+        if (!process.stdin.isTTY) {
           console.error(
-            'Error: --url and --token are required. Example: cork sync setup --url https://... --token <secret>'
+            'Error: Interactive wizard requires a TTY. Use "cork sync setup --github --token <token>" or "cork sync setup --url <url> --token <token>".'
           );
           process.exit(1);
         }
+        await runSyncWizardCli(!Boolean(flags['no-auto-sync']), noQr);
+        return;
+      }
+
+      if (sub === 'qr') {
+        const cfg = readSyncConfig();
+        if (!cfg) {
+          console.error('Sync is not configured. Run "cork sync wizard" or "cork sync setup" first.');
+          process.exit(1);
+        }
+        const pairingUrl = buildConfigPairingUrl(cfg);
+        if (flags['json']) {
+          console.log(
+            JSON.stringify({
+              ok: true,
+              provider: cfg.provider || 'relay',
+              pairingUrl,
+              qrSvg: renderQrSvg(pairingUrl),
+            })
+          );
+          return;
+        }
+        printPairingQrBlock(pairingUrl, noQr);
+        return;
+      }
+
+      if (sub === 'setup' || sub === 'login') {
         const autoSync = !Boolean(flags['no-auto-sync']);
+        const isGithub = Boolean(flags['github']);
+
+        if (isGithub) {
+          const token = getFlag(flags, 'token', 't') || positional[2];
+          if (!token) {
+            console.error(
+              'Error: --token is required with --github. Create one at: https://github.com/settings/tokens/new?scopes=gist&description=cork-mobile-sync'
+            );
+            process.exit(1);
+          }
+          const gistId = getFlag(flags, 'gist', 'g');
+          const pwaUrl = getFlag(flags, 'pwa-url');
+          const res = await setupGitHubSync(token, { gistId, pwaUrl, autoSync });
+          if (flags['json']) {
+            console.log(
+              JSON.stringify({
+                ok: true,
+                provider: 'github-gist',
+                gistId: res.config.gistId,
+                gistUrl: res.gistUrl,
+                githubUser: res.config.githubUser,
+                pwaUrl: res.config.pwaUrl,
+                autoSync: res.config.autoSync,
+                reusedExisting: res.reusedExisting,
+                remoteProjects: res.state.projects.length,
+                pendingOps: res.state.pendingOps.length,
+                pairingUrl: res.pairingUrl,
+              })
+            );
+            return;
+          }
+          console.log(`Connected to GitHub Gist: ${res.gistUrl}${res.reusedExisting ? ' (reused)' : ' (created)'}`);
+          if (res.config.githubUser) {
+            console.log(`GitHub user:      @${res.config.githubUser}`);
+          }
+          console.log(`Auto-sync:        ${res.config.autoSync ? 'enabled' : 'disabled'}`);
+          console.log(`Remote projects:  ${res.state.projects.length}`);
+          console.log(`Pending mobile ops: ${res.state.pendingOps.length}`);
+          printPairingQrBlock(res.pairingUrl, noQr);
+          return;
+        }
+
+        const url = getFlag(flags, 'url', 'u') || positional[2];
+        const token = getFlag(flags, 'token', 't') || positional[3];
+        if (!url && !token && process.stdin.isTTY) {
+          await runSyncWizardCli(autoSync, noQr);
+          return;
+        }
+        if (!url || !token) {
+          console.error(
+            'Error: Provide --github --token <token>, OR --url <url> --token <token>, OR run "cork sync wizard".'
+          );
+          process.exit(1);
+        }
         const res = await setupSync(url, token, autoSync);
         if (flags['json']) {
           console.log(
             JSON.stringify({
               ok: true,
+              provider: 'relay',
               relayUrl: res.config.relayUrl,
               autoSync: res.config.autoSync,
               remoteProjects: res.state.projects.length,
@@ -599,7 +765,7 @@ async function main() {
         console.log(`Auto-sync:        ${res.config.autoSync ? 'enabled' : 'disabled'}`);
         console.log(`Remote projects:  ${res.state.projects.length}`);
         console.log(`Pending mobile ops: ${res.state.pendingOps.length}`);
-        console.log(`\nMobile pairing URL (open on phone):\n  ${res.pairingUrl}`);
+        printPairingQrBlock(res.pairingUrl, noQr);
         return;
       }
 
@@ -610,13 +776,20 @@ async function main() {
           return;
         }
         if (!status.configured || !status.config) {
-          console.log('Sync is not configured. Run "cork sync setup --url <url> --token <token>".');
+          console.log('Sync is not configured. Run "cork sync wizard" or "cork sync setup --github --token <token>".');
           return;
         }
-        console.log(`Relay URL:       ${status.config.relayUrl}`);
+        if (status.config.provider === 'github-gist') {
+          console.log(`Provider:        GitHub Gist${status.config.githubUser ? ` (@${status.config.githubUser})` : ''}`);
+          console.log(`Gist:            ${status.config.gistUrl || status.config.gistId}`);
+          console.log(`Mobile PWA URL:  ${status.config.pwaUrl || DEFAULT_GITHUB_PWA_URL}`);
+        } else {
+          console.log(`Provider:        Self-Hosted Relay`);
+          console.log(`Relay URL:       ${status.config.relayUrl}`);
+        }
         console.log(`Auto-sync:       ${status.config.autoSync ? 'enabled' : 'disabled'}`);
         console.log(
-          `Relay status:    ${status.relayReachable ? 'reachable' : `unreachable (${status.relayError || 'error'})`}`
+          `Status:          ${status.relayReachable ? 'reachable' : `unreachable (${status.relayError || 'error'})`}`
         );
         console.log(`Remote projects: ${status.remoteProjectCount}`);
         console.log(`Pending ops:     ${status.pendingOpsTotal}`);
@@ -678,12 +851,16 @@ async function main() {
   cork init-agent [file] [--update]  Add or update cork instructions for coding agents
   cork relay [--port <n>] [--host <addr>] [--data <dir>] [--token <secret>] [--public-url <url>]
                                      Start self-hosted Mobile PWA & sync relay server
+  cork sync wizard                   Interactive guided mobile sync setup + QR code
+  cork sync setup --github --token <token> [--gist <id>] [--pwa-url <url>] [--no-auto-sync]
+                                     Configure zero-server sync via private GitHub Gist
   cork sync setup --url <url> --token <token> [--no-auto-sync]
                                      Configure connection to a cork relay server
+  cork sync qr [--json]              Show mobile pairing link & QR code
   cork sync [--all] [--push-only] [--pull-only] [--json]
                                      Pull mobile ops and push project snapshot(s)
-  cork sync status [--json]          Show relay connection and per-project sync status
-  cork sync disconnect               Remove saved relay connection settings
+  cork sync status [--json]          Show sync connection and per-project sync status
+  cork sync disconnect               Remove saved sync connection settings
   cork push [--all] [--json]         Alias for cork sync --push-only`);
   }
 }

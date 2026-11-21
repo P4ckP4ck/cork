@@ -107,12 +107,16 @@ cork archived [--search "..."] [--json]
 cork init-agent [file] [--update]  Add or update cork instructions for coding agents
 cork relay [--port <n>] [--host <addr>] [--data <dir>] [--token <secret>] [--public-url <url>]
                                    Start self-hosted Mobile PWA & sync relay server
+cork sync wizard                   Interactive guided mobile sync setup + QR code
+cork sync setup --github --token <token> [--gist <id>] [--pwa-url <url>] [--no-auto-sync]
+                                   Configure zero-server sync via private GitHub Gist
 cork sync setup --url <url> --token <token> [--no-auto-sync]
                                    Configure connection to a cork relay server
+cork sync qr [--json]              Show mobile pairing link & QR code
 cork sync [--all] [--push-only] [--pull-only] [--json]
                                    Pull mobile ops and push project snapshot(s)
-cork sync status [--json]          Show relay connection and per-project sync status
-cork sync disconnect               Remove saved relay connection settings
+cork sync status [--json]          Show sync connection and per-project sync status
+cork sync disconnect               Remove saved sync connection settings
 cork push [--all] [--json]         Alias for cork sync --push-only
 ```
 
@@ -120,9 +124,25 @@ cork push [--all] [--json]         Alias for cork sync --push-only
 
 ## Mobile PWA & Sync
 
-Browse all registered projects and capture or complete tasks on your phone even when your workstation is powered off. Your local `.cork/backlog.jsonc` stays the single source of truth; the relay only mirrors board snapshots and queues atomic mobile operations (`ADD_TASK`, `UPDATE_TASK`, `COMPLETE_TASK`, `DELETE_TASK`) until your computer pulls and acknowledges them.
+Browse all registered projects, add tasks, and **answer agent questions** on your phone even when your workstation is powered off. Your local `.cork/backlog.jsonc` stays the single source of truth; the sync backend only mirrors board snapshots and queues atomic mobile operations (`ADD_TASK`, `UPDATE_TASK`, `COMPLETE_TASK`, `DELETE_TASK`) until your computer pulls and acknowledges them.
 
-### Option 1: Built-in Self-Hosted Relay + Tailscale (Recommended)
+Click **Mobile sync** in the desktop web UI header (or run `cork sync wizard`) for a step-by-step guided setup with exact links, local QR code generation, and Android/iOS Home Screen install instructions.
+
+### Option 1: GitHub Gist + GitHub Pages (Recommended — Zero Server)
+
+Works on Android and iOS with no server to run and works even when your computer is turned off:
+
+1. Create a GitHub token with the `gist` scope (or click **Mobile sync** → **GitHub Gist** in the web UI for a pre-filled 1-click link).
+2. Run the setup (or complete the web UI wizard):
+
+   ```bash
+   cork sync setup --github --token <GITHUB_TOKEN>
+   cork sync --all
+   ```
+
+3. Scan the printed QR code on your phone to pair in one tap, then install it to your Home Screen (**Install App** on Android Chrome, or **Share → Add to Home Screen** on iOS Safari).
+
+### Option 2: Built-in Self-Hosted Relay + Tailscale (Private & Direct)
 
 1. Start the built-in relay on an always-on machine (Raspberry Pi, NAS, home server) and expose it over HTTPS with Tailscale Serve (required for installing the PWA on iOS/Android, with zero open internet ports):
 
@@ -138,13 +158,13 @@ Browse all registered projects and capture or complete tasks on your phone even 
    cork sync --all
    ```
 
-3. Open the printed `#pair=...` URL on your phone and tap **Add to Home Screen** (or **Install App**).
+3. Scan the printed QR code or open the `#pair=...` URL on your phone and tap **Add to Home Screen** (or **Install App**).
 
-### Option 2: Docker
+### Option 3: Docker
 
 Use [`deploy/docker/docker-compose.yml`](deploy/docker/docker-compose.yml) to run `cork relay` in a container with persistent volume storage at `/data`.
 
-### Option 3: Serverless (Cloudflare Workers + D1)
+### Option 4: Serverless (Cloudflare Workers + D1)
 
 For zero server maintenance on Cloudflare's free tier, see [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md).
 
