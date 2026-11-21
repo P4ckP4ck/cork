@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -267,6 +268,28 @@ async function build() {
   fs.writeFileSync(path.join(pagesDir, 'icon-512.png'), icon512);
   fs.writeFileSync(path.join(pagesDir, '.nojekyll'), '', 'utf-8');
 
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf-8'));
+  const pkgVersion = typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0';
+  const tsFiles = fs
+    .readdirSync(path.join(rootDir, 'src'))
+    .filter((name) => name.endsWith('.ts'))
+    .sort();
+  const buildHasher = crypto.createHash('sha256');
+  buildHasher.update(pkgVersion);
+  buildHasher.update('\0');
+  buildHasher.update(assembledHtml);
+  buildHasher.update('\0');
+  buildHasher.update(assembledMobileHtml);
+  buildHasher.update('\0');
+  buildHasher.update(mobileSw);
+  for (const tsFile of tsFiles) {
+    buildHasher.update('\0');
+    buildHasher.update(tsFile);
+    buildHasher.update('\0');
+    buildHasher.update(fs.readFileSync(path.join(rootDir, 'src', tsFile), 'utf-8'));
+  }
+  const buildId = `${pkgVersion}-${buildHasher.digest('hex').slice(0, 8)}`;
+
   const cliOutfile = path.join(distDir, 'cli.js');
   await esbuild.build({
     entryPoints: [path.join(rootDir, 'src/cli.ts')],
@@ -275,6 +298,8 @@ async function build() {
     format: 'esm',
     outfile: cliOutfile,
     define: {
+      __CORK_VERSION__: JSON.stringify(pkgVersion),
+      __CORK_BUILD_ID__: JSON.stringify(buildId),
       __CORK_UI_HTML__: JSON.stringify(assembledHtml),
       __CORK_MOBILE_HTML__: JSON.stringify(assembledMobileHtml),
       __CORK_MOBILE_SW__: JSON.stringify(mobileSw),

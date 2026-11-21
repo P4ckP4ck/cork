@@ -1,6 +1,6 @@
 {
   "name": "cork",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Local-first Kanban board & CLI for human-agent collaboration",
   "author": "P4ckP4ck",
   "license": "MIT",

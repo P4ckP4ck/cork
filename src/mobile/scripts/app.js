@@ -13,6 +13,7 @@
   let searchQuery = '';
   let isSyncing = false;
   let isOnline = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+  let syncError = '';
   let activeSheet = null; // { kind: 'quick-add' | 'edit' | 'settings', ... }
   let pairingError = '';
   let pairingTab = 'github-gist'; // 'github-gist' | 'relay'
@@ -179,6 +180,7 @@
       cachedState = freshState;
       store.saveCachedState(freshState);
       isOnline = true;
+      syncError = '';
       isSyncing = false;
       renderAll();
       if (!silent) {
@@ -193,10 +195,16 @@
     } catch (err) {
       isSyncing = false;
       if (err && err.status === 401) {
-        showToast('Authentication failed — check token in Settings', null, null, 4500);
+        syncError = 'Authentication failed — check token or re-scan QR code in Settings.';
+        showToast(syncError, null, null, 4500);
       } else if (err && err.status === 400) {
-        showToast((err && err.message) || 'Encryption key error — check Settings', null, null, 5000);
+        syncError = (err && err.message) || 'Encryption key error — re-scan QR code in Settings.';
+        showToast(syncError, null, null, 5000);
+      } else if (err && err.status === 404) {
+        syncError = (err && err.message) || 'Sync target not found (404) — check Settings.';
+        showToast(syncError, null, null, 4500);
       } else {
+        syncError = '';
         isOnline = false;
         if (!silent) {
           showToast('Offline — changes queued locally', null, null, 3000);
@@ -329,7 +337,10 @@
 
     let statusClass = 'status-pill';
     let statusText = 'Synced';
-    if (!isOnline) {
+    if (syncError) {
+      statusClass += ' offline';
+      statusText = 'Sync error';
+    } else if (!isOnline) {
       statusClass += ' offline';
       statusText = outbox.length > 0 ? outbox.length + ' queued' : 'Offline';
     } else if (totalPending > 0) {
@@ -562,7 +573,13 @@
     const q = searchQuery.trim().toLowerCase();
 
     let bannerHtml = '';
-    if (outbox.length > 0) {
+    if (syncError) {
+      bannerHtml =
+        '<div class="sync-banner offline">' +
+        '  <span>' + esc(syncError) + '</span>' +
+        '  <button type="button" class="sync-banner-btn" data-action="open-settings">Settings</button>' +
+        '</div>';
+    } else if (outbox.length > 0) {
       bannerHtml =
         '<div class="sync-banner' + (!isOnline ? ' offline' : '') + '">' +
         '  <span>' + outbox.length + ' offline change(s) waiting to upload</span>' +
@@ -624,11 +641,15 @@
           '</div>';
       }
     } else if (merged.length === 0) {
-      contentHtml =
-        '<div class="empty-state">' +
-        '  <h2>No synced projects yet</h2>' +
-        '  <p>On your computer, run <code>cork sync --all</code> (or click Sync Now in cork) to push your boards here.</p>' +
-        '</div>';
+      contentHtml = syncError
+        ? '<div class="empty-state">' +
+          '  <h2>Unable to sync</h2>' +
+          '  <p>' + esc(syncError) + '</p>' +
+          '</div>'
+        : '<div class="empty-state">' +
+          '  <h2>No synced projects yet</h2>' +
+          '  <p>On your computer, run <code>cork sync --all</code> (or click Sync Now in cork) to push your boards here.</p>' +
+          '</div>';
     } else {
       contentHtml =
         '<div class="section-label">Projects (' + merged.length + ')</div>' +
@@ -720,7 +741,15 @@
           catTasks.map((t) => renderTaskCardHtml(project.projectId, t, '', blockedSet.has(t.id))).join('') +
           '</div>';
 
+    const errBannerHtml = syncError
+      ? '<div class="sync-banner offline" style="margin: 10px 12px 0;">' +
+        '  <span>' + esc(syncError) + '</span>' +
+        '  <button type="button" class="sync-banner-btn" data-action="open-settings">Settings</button>' +
+        '</div>'
+      : '';
+
     main.innerHTML =
+      errBannerHtml +
       '<div class="cat-tabs-bar" role="tablist">' + tabsHtml + '</div>' +
       listHtml;
 
@@ -774,6 +803,7 @@
       cachedState = freshState;
       store.saveCachedState(freshState);
       isOnline = true;
+      syncError = '';
       pairingError = '';
       closeSheet();
       renderAll();
@@ -1447,6 +1477,7 @@
       config = null;
       outbox = [];
       cachedState = { projects: [], pendingOps: [], serverTime: '' };
+      syncError = '';
       activeProjectId = null;
       activeSheet = null;
       renderAll();
@@ -1554,6 +1585,7 @@
         cachedState = freshState;
         store.saveCachedState(freshState);
         isOnline = true;
+        syncError = '';
         renderAll();
         showToast(
           candidateCfg.provider === 'github-gist' ? 'Connected to GitHub Gist' : 'Connected to relay',

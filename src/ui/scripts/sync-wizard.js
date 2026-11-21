@@ -28,6 +28,14 @@ let syncWizardState = {
   relayToken: '',
 };
 
+function formatSyncError(err, fallback) {
+  const msg = err?.message || fallback;
+  if (/route not found/i.test(msg)) {
+    return 'The running cork server is an older version without sync endpoints. Run "cork" (or "cork --restart") to restart it, then reload this page.';
+  }
+  return msg;
+}
+
 function updateSyncStatusDot() {
   const dot = document.getElementById('sync-status-dot');
   const btn = document.getElementById('sync-setup-btn');
@@ -99,7 +107,7 @@ async function refreshSyncModalData(preserveWizardMode) {
     }
     updateSyncStatusDot();
   } catch (err) {
-    syncWizardState.error = err?.message || 'Failed to load sync status.';
+    syncWizardState.error = formatSyncError(err, 'Failed to load sync status.');
     if (syncWizardState.mode === 'loading') {
       syncWizardState.mode = 'wizard';
     }
@@ -176,7 +184,7 @@ async function recheckSyncEnvironment() {
     }
     showToast('Environment re-checked');
   } catch (err) {
-    syncWizardState.error = err?.message || 'Environment check failed';
+    syncWizardState.error = formatSyncError(err, 'Environment check failed');
   }
   renderSyncModal();
 }
@@ -230,7 +238,7 @@ async function startEmbeddedRelayFromWizard() {
     }
     showToast(res.alreadyRunning ? 'Local relay is already running on :4180' : 'Local relay started on :4180');
   } catch (err) {
-    syncWizardState.error = err?.message || 'Could not start local relay';
+    syncWizardState.error = formatSyncError(err, 'Could not start local relay');
   } finally {
     syncWizardState.relayBusy = false;
     renderSyncModal();
@@ -321,7 +329,7 @@ async function submitSyncWizardSetup(method) {
     syncWizardState.step = 3;
     showToast('Mobile sync connected!');
   } catch (err) {
-    syncWizardState.error = err?.message || 'Setup failed.';
+    syncWizardState.error = formatSyncError(err, 'Setup failed.');
   } finally {
     syncWizardState.busy = false;
     renderSyncModal();
@@ -351,7 +359,7 @@ async function triggerSyncNowFromModal() {
     );
     await Promise.all([refreshSyncModalData(true), loadBoard(), loadProjects()]);
   } catch (err) {
-    syncWizardState.error = err?.message || 'Sync failed.';
+    syncWizardState.error = formatSyncError(err, 'Sync failed.');
   } finally {
     syncWizardState.busy = false;
     renderSyncModal();
@@ -370,7 +378,7 @@ async function toggleAutoSyncFromModal(checked) {
     updateSyncStatusDot();
     showToast(checked ? 'Auto-sync enabled' : 'Auto-sync disabled');
   } catch (err) {
-    syncWizardState.error = err?.message || 'Failed to update auto-sync.';
+    syncWizardState.error = formatSyncError(err, 'Failed to update auto-sync.');
   }
   renderSyncModal();
 }
@@ -389,7 +397,7 @@ async function updateDashboardPwaUrl() {
     syncWizardState.ghPwaUrl = nextUrl;
     showToast('Updated mobile app URL & QR code');
   } catch (err) {
-    syncWizardState.error = err?.message || 'Invalid URL';
+    syncWizardState.error = formatSyncError(err, 'Invalid URL');
   }
   renderSyncModal();
 }
@@ -419,7 +427,7 @@ async function handleDisconnectSync() {
     showToast('Disconnected mobile sync');
     await refreshSyncModalData(false);
   } catch (err) {
-    syncWizardState.error = err?.message || 'Could not disconnect';
+    syncWizardState.error = formatSyncError(err, 'Could not disconnect');
     renderSyncModal();
   }
 }
@@ -440,7 +448,7 @@ async function enableSyncEncryptionFromModal() {
         : 'E2E encryption enabled! Re-scan the QR code on your phone.'
     );
   } catch (err) {
-    syncWizardState.error = err?.message || 'Could not enable E2E encryption.';
+    syncWizardState.error = formatSyncError(err, 'Could not enable E2E encryption.');
   } finally {
     syncWizardState.busy = false;
     renderSyncModal();

@@ -7,6 +7,7 @@ import {
   getAgentInstructionStatus,
   injectAgentInstructions,
 } from './agent-instructions.js';
+import { CORK_BUILD_ID, CORK_VERSION } from './build-info.js';
 import { renderQrSvg } from './qr.js';
 import {
   clearServerInfo,
@@ -448,11 +449,9 @@ export async function startServer(
     try {
       // Frontend HTML
       if (method === 'GET' && pathname === '/') {
-        const html = fs.existsSync(uiHtmlPath)
-          ? fs.readFileSync(uiHtmlPath, 'utf-8')
-          : typeof __CORK_UI_HTML__ !== 'undefined'
-            ? __CORK_UI_HTML__
-            : '';
+        const embeddedHtml =
+          typeof __CORK_UI_HTML__ === 'string' && __CORK_UI_HTML__ ? __CORK_UI_HTML__ : '';
+        const html = embeddedHtml || (fs.existsSync(uiHtmlPath) ? fs.readFileSync(uiHtmlPath, 'utf-8') : '');
         if (!html) {
           return sendJson(res, 500, { error: 'UI HTML bundle is unavailable' });
         }
@@ -481,6 +480,8 @@ export async function startServer(
           ok: true,
           service: 'cork',
           pid: process.pid,
+          version: CORK_VERSION,
+          buildId: CORK_BUILD_ID,
           defaultProject: defaultProjectPath,
         });
       }
@@ -1171,6 +1172,8 @@ export async function startServer(
       port: activePort,
       url,
       startedAt: new Date().toISOString(),
+      version: CORK_VERSION,
+      buildId: CORK_BUILD_ID,
     });
     onSignal = () => {
       clearServerInfo(process.pid);

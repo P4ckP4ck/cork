@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
 
@@ -23,6 +23,10 @@ let listProjectsWithStats;
 let getAgentInstructionStatus;
 let injectAgentInstructions;
 let startServer;
+let probeRunningServer;
+let writeServerInfo;
+let readServerInfo;
+let stopRunningServer;
 
 function createProjectDir(prefix) {
   return fs.mkdtempSync(path.join(tempRoot, prefix));
@@ -314,7 +318,7 @@ describe('cork core test suite', () => {
     const bundlePath = path.join(tempRoot, 'cork-bundle.mjs');
     const entryContents = [
       "export { BoardStorage } from './src/storage.ts';",
-      "export { registerProject, unregisterProject, listProjectsWithStats } from './src/registry.ts';",
+      "export { registerProject, unregisterProject, listProjectsWithStats, probeRunningServer, writeServerInfo, readServerInfo, stopRunningServer } from './src/registry.ts';",
       "export { getAgentInstructionStatus, injectAgentInstructions } from './src/agent-instructions.ts';",
       "export { startServer } from './src/server.ts';",
     ].join('\n');
@@ -330,6 +334,8 @@ describe('cork core test suite', () => {
       platform: 'node',
       outfile: bundlePath,
       define: {
+        __CORK_VERSION__: JSON.stringify('test-ver'),
+        __CORK_BUILD_ID__: JSON.stringify('test-build-123'),
         __CORK_UI_HTML__: JSON.stringify('<html><body>test</body></html>'),
       },
     });
@@ -339,6 +345,10 @@ describe('cork core test suite', () => {
     registerProject = mod.registerProject;
     unregisterProject = mod.unregisterProject;
     listProjectsWithStats = mod.listProjectsWithStats;
+    probeRunningServer = mod.probeRunningServer;
+    writeServerInfo = mod.writeServerInfo;
+    readServerInfo = mod.readServerInfo;
+    stopRunningServer = mod.stopRunningServer;
     getAgentInstructionStatus = mod.getAgentInstructionStatus;
     injectAgentInstructions = mod.injectAgentInstructions;
     startServer = mod.startServer;
@@ -1599,5 +1609,105 @@ describe('cork core test suite', () => {
     assert.ok(tbodyHtml.includes('badge-question-archive'));
     assert.ok(tbodyHtml.includes('Use HttpOnly cookies'));
     assert.ok(tbodyHtml.includes('for t-101'));
+  });
+
+  it('server build identity, embedded UI precedence, and legacy server auto-replacement', async () => {
+    const projDir = createProjectDir('stale-server-');
+    const storage = new BoardStorage(projDir);
+    storage.ensureInitialized();
+
+    // Place a decoy ui.html next to cork-bundle.mjs to verify embedded __CORK_UI_HTML__ takes precedence
+    const decoyUiPath = path.join(tempRoot, 'ui.html');
+    fs.writeFileSync(decoyUiPath, '<html><body>DECOY-STALE-UI</body></html>', 'utf-8');
+
+    const handle = await startServer(storage, {
+      port: 0,
+      shouldOpen: false,
+      registerAsSharedServer: false,
+    });
+
+    try {
+      const baseUrl = `http://127.0.0.1:${handle.port}`;
+      const healthRes = await requestJson(`${baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.data?.version, 'test-ver');
+      assert.equal(healthRes.data?.buildId, 'test-build-123');
+
+      const uiRes = await fetch(`${baseUrl}/`);
+      const uiBody = await uiRes.text();
+      assert.equal(uiRes.status, 200);
+      assert.equal(uiBody, '<html><body>test</body></html>');
+      assert.equal(uiBody.includes('DECOY-STALE-UI'), false);
+    } finally {
+      await handle.close();
+      fs.rmSync(decoyUiPath, { force: true });
+    }
+
+    // Spawn a mock legacy v1.0.0 server returning /api/health without version/buildId
+    const mockScript = `
+      const http = require('node:http');
+      const server = http.createServer((req, res) => {
+        if (req.url === '/api/health') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, service: 'cork', pid: process.pid }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Route not found' }));
+      });
+      server.listen(0, '127.0.0.1', () => {
+        process.stdout.write(String(server.address().port) + '\\n');
+      });
+      process.on('SIGTERM', () => server.close(() => process.exit(0)));
+    `;
+
+    const child = spawn(process.execPath, ['-e', mockScript], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      const legacyPort = await new Promise((resolve, reject) => {
+        let buf = '';
+        const timer = setTimeout(() => reject(new Error('Mock legacy server start timeout')), 5000);
+        child.stdout.on('data', (chunk) => {
+          buf += chunk.toString();
+          const line = buf.trim();
+          if (line) {
+            clearTimeout(timer);
+            resolve(Number(line));
+          }
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Mock server exited early with code ${code}`));
+        });
+      });
+
+      assert.ok(Number.isInteger(legacyPort) && legacyPort > 0);
+      const legacyInfo = {
+        pid: child.pid,
+        port: legacyPort,
+        url: `http://127.0.0.1:${legacyPort}`,
+        startedAt: '2026-11-20T21:14:21.176Z',
+      };
+      writeServerInfo(legacyInfo);
+
+      const probed = await probeRunningServer();
+      assert.ok(probed);
+      assert.equal(probed.pid, child.pid);
+      assert.equal(probed.buildId, undefined);
+      assert.equal(probed.version, undefined);
+
+      const stopped = await stopRunningServer(probed);
+      assert.equal(stopped, true);
+      assert.equal(readServerInfo(), null);
+      assert.equal(await probeRunningServer(), null);
+    } finally {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // already exited
+      }
+    }
   });
 });

@@ -5,8 +5,14 @@ import {
   getAgentInstructionStatus,
   injectAgentInstructions,
 } from './agent-instructions.js';
+import { CORK_BUILD_ID, CORK_VERSION } from './build-info.js';
 import { renderQrSvg, renderQrTerminal } from './qr.js';
-import { normalizeProjectPath, probeRunningServer, registerProject } from './registry.js';
+import {
+  normalizeProjectPath,
+  probeRunningServer,
+  registerProject,
+  stopRunningServer,
+} from './registry.js';
 import { startRelayServer } from './relay.js';
 import { openBrowser, startServer } from './server.js';
 import { BoardStorage } from './storage.js';
@@ -42,6 +48,7 @@ const BOOLEAN_FLAGS = new Set([
   'no-auto-sync',
   'github',
   'no-qr',
+  'restart',
 ]);
 
 function parseArgs(argv: string[]) {
@@ -280,21 +287,43 @@ async function main() {
 
       const noOpen = Boolean(flags['no-open']);
       const standalone = Boolean(flags['standalone']);
+      const forceRestart = Boolean(flags['restart']);
 
       if (!hasExplicitPort && !standalone) {
         const running = await probeRunningServer();
         if (running) {
-          storage.ensureInitialized();
-          tryRegisterCurrentProject();
-          const resolvedCwd = normalizeProjectPath(cwd);
-          const projectUrl = `${running.url}/?project=${encodeURIComponent(resolvedCwd)}`;
-          console.log(`cork already running at ${running.url}`);
-          console.log(`Opened project: ${resolvedCwd}`);
-          console.log(`URL: ${projectUrl}`);
-          if (!noOpen) {
-            openBrowser(projectUrl);
+          const isStaleBuild =
+            !running.buildId ||
+            running.buildId !== CORK_BUILD_ID ||
+            running.version !== CORK_VERSION;
+
+          if (!forceRestart && !isStaleBuild) {
+            storage.ensureInitialized();
+            tryRegisterCurrentProject();
+            const resolvedCwd = normalizeProjectPath(cwd);
+            const projectUrl = `${running.url}/?project=${encodeURIComponent(resolvedCwd)}`;
+            console.log(`cork already running at ${running.url}`);
+            console.log(`Opened project: ${resolvedCwd}`);
+            console.log(`URL: ${projectUrl}`);
+            if (!noOpen) {
+              openBrowser(projectUrl);
+            }
+            return;
           }
-          return;
+
+          if (forceRestart) {
+            console.log(`Restarting running cork server (PID ${running.pid})...`);
+          } else {
+            console.log(
+              `Replacing outdated cork server (PID ${running.pid}, ${running.version || 'older version'} -> ${CORK_VERSION})...`
+            );
+          }
+          const stopped = await stopRunningServer(running);
+          if (!stopped) {
+            console.warn(
+              `Warning: Could not stop existing server (PID ${running.pid}); starting on a new port if needed.`
+            );
+          }
         }
       }
 
@@ -845,8 +874,8 @@ async function main() {
 
     default:
       console.log(`Usage:
-  cork [serve] [--port <n>] [--no-open] [--standalone]
-                                     Start board UI (reuses shared server unless --port or --standalone)
+  cork [serve] [--port <n>] [--no-open] [--standalone] [--restart]
+                                     Start board UI (reuses matching shared server unless --port, --standalone, or --restart)
   cork list [--json] [--open] [-c <category>] [-p <low|normal|high>] [--type task|question] [--unanswered] [--answered]
                                      List active tasks and questions
   cork add "<title>" [-c <category>] [-p low|normal|high] [-d "<details>"] [--type task|question] [--for <id>] [--by agent]

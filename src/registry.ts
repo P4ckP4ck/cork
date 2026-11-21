@@ -393,6 +393,12 @@ export function readServerInfo(): RunningServerInfo | null {
         port: raw.port,
         url: raw.url,
         startedAt: raw.startedAt,
+        ...(typeof raw.version === 'string' && raw.version.trim()
+          ? { version: raw.version.trim() }
+          : {}),
+        ...(typeof raw.buildId === 'string' && raw.buildId.trim()
+          ? { buildId: raw.buildId.trim() }
+          : {}),
       };
     }
     return null;
@@ -476,9 +482,32 @@ export function probeRunningServer(timeoutMs = 600): Promise<RunningServerInfo |
             return finish(null);
           }
           try {
-            const data = JSON.parse(body) as { ok?: unknown; service?: unknown };
+            const data = JSON.parse(body) as {
+              ok?: unknown;
+              service?: unknown;
+              pid?: unknown;
+              version?: unknown;
+              buildId?: unknown;
+            };
             if (data.ok === true && data.service === 'cork') {
-              return finish(info);
+              const livePid =
+                typeof data.pid === 'number' && Number.isInteger(data.pid) && data.pid > 0
+                  ? data.pid
+                  : info.pid;
+              const liveVersion =
+                typeof data.version === 'string' && data.version.trim()
+                  ? data.version.trim()
+                  : info.version;
+              const liveBuildId =
+                typeof data.buildId === 'string' && data.buildId.trim()
+                  ? data.buildId.trim()
+                  : info.buildId;
+              return finish({
+                ...info,
+                pid: livePid,
+                ...(liveVersion ? { version: liveVersion } : {}),
+                ...(liveBuildId ? { buildId: liveBuildId } : {}),
+              });
             }
           } catch {
             // invalid JSON
@@ -497,4 +526,49 @@ export function probeRunningServer(timeoutMs = 600): Promise<RunningServerInfo |
       finish(null);
     });
   });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Terminate a previously started shared cork server process and clear server.json.
+ */
+export async function stopRunningServer(
+  info: RunningServerInfo,
+  timeoutMs = 2000
+): Promise<boolean> {
+  if (!Number.isInteger(info.pid) || info.pid <= 0 || info.pid === process.pid) {
+    return false;
+  }
+
+  try {
+    process.kill(info.pid, 'SIGTERM');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') {
+      clearServerInfo(info.pid);
+      return true;
+    }
+    return false;
+  }
+
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (Date.now() <= deadline) {
+    await sleep(50);
+    try {
+      process.kill(info.pid, 0);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ESRCH') {
+        await sleep(50);
+        clearServerInfo(info.pid);
+        return true;
+      }
+      return false;
+    }
+  }
+
+  return false;
 }

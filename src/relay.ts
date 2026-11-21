@@ -93,12 +93,12 @@ class RelayHttpError extends Error {
 }
 
 function loadTextAsset(filename: string, embedded: string | undefined): string {
+  if (typeof embedded === 'string' && embedded.length > 0) {
+    return embedded;
+  }
   const sameDirPath = path.join(__dirname, filename);
   if (fs.existsSync(sameDirPath)) {
     return fs.readFileSync(sameDirPath, 'utf-8');
-  }
-  if (typeof embedded === 'string' && embedded.length > 0) {
-    return embedded;
   }
   const distFallback = path.resolve(__dirname, '../dist', filename);
   if (fs.existsSync(distFallback)) {
@@ -108,12 +108,12 @@ function loadTextAsset(filename: string, embedded: string | undefined): string {
 }
 
 function loadBinaryAsset(filename: string, embeddedBase64: string | undefined): Buffer | null {
+  if (typeof embeddedBase64 === 'string' && embeddedBase64.length > 0) {
+    return Buffer.from(embeddedBase64, 'base64');
+  }
   const sameDirPath = path.join(__dirname, filename);
   if (fs.existsSync(sameDirPath)) {
     return fs.readFileSync(sameDirPath);
-  }
-  if (typeof embeddedBase64 === 'string' && embeddedBase64.length > 0) {
-    return Buffer.from(embeddedBase64, 'base64');
   }
   const distFallback = path.resolve(__dirname, '../dist', filename);
   if (fs.existsSync(distFallback)) {

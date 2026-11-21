@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cork-mobile-v2';
+const CACHE_NAME = 'cork-mobile-v3';
 const APP_SHELL = ['./', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (event) => {

@@ -77,6 +77,8 @@ export interface RunningServerInfo {
   port: number;
   url: string;
   startedAt: string;
+  version?: string;
+  buildId?: string;
 }
 
 export interface AgentInstructionTarget {
