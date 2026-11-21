@@ -89,7 +89,11 @@ jobs:
           npx cap sync android
 
       - name: Accept Android SDK licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Prepare signing keystore (optional)
         env:
@@ -118,8 +122,14 @@ jobs:
 
       - name: Stage APK artifact
         run: |
+          APK_PATH="mobile-app/android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "Expected release APK not found at $APK_PATH"
+            ls -la mobile-app/android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
           mkdir -p release
-          cp mobile-app/android/app/build/outputs/apk/release/app-release.apk release/cork-android.apk
+          cp "$APK_PATH" release/cork-android.apk
           ls -lh release/cork-android.apk
 
       - name: Upload Android APK artifact
@@ -146,3 +156,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release/*
+          generate_release_notes: true

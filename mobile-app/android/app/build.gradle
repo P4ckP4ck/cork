@@ -4,12 +4,17 @@ android {
     namespace = "dev.cork.mobile"
     compileSdk = rootProject.ext.compileSdkVersion
     def corkVersionCode = (System.getenv("CORK_VERSION_CODE") ?: "1").toInteger()
-    def corkVersionName = System.getenv("CORK_VERSION_NAME") ?: "1.0.0"
+    def corkVersionName = System.getenv("CORK_VERSION_NAME") ?: "1.1.0"
     def keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
     def keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
     def keyAliasEnv = System.getenv("ANDROID_KEY_ALIAS")
     def keyPasswordEnv = System.getenv("ANDROID_KEY_PASSWORD")
-    def hasReleaseSigning = keystorePath && file(keystorePath).exists() && keystorePassword && keyAliasEnv && keyPasswordEnv
+    def hasReleaseSigning = Boolean.valueOf(
+        keystorePath != null && !keystorePath.isEmpty() && file(keystorePath).exists() &&
+        keystorePassword != null && !keystorePassword.isEmpty() &&
+        keyAliasEnv != null && !keyAliasEnv.isEmpty() &&
+        keyPasswordEnv != null && !keyPasswordEnv.isEmpty()
+    )
 
     defaultConfig {
         applicationId "dev.cork.mobile"
@@ -25,8 +30,8 @@ android {
         }
     }
     signingConfigs {
-        release {
-            if (hasReleaseSigning) {
+        if (hasReleaseSigning) {
+            release {
                 storeFile file(keystorePath)
                 storePassword keystorePassword
                 keyAlias keyAliasEnv
