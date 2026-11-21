@@ -101,7 +101,48 @@ cork rm <id>                       Delete task from backlog or archive
 cork archived [--search "..."] [--json]
                                    Search/list archived tasks (alias: history)
 cork init-agent [file] [--update]  Add or update cork instructions for coding agents
+cork relay [--port <n>] [--host <addr>] [--data <dir>] [--token <secret>] [--public-url <url>]
+                                   Start self-hosted Mobile PWA & sync relay server
+cork sync setup --url <url> --token <token> [--no-auto-sync]
+                                   Configure connection to a cork relay server
+cork sync [--all] [--push-only] [--pull-only] [--json]
+                                   Pull mobile ops and push project snapshot(s)
+cork sync status [--json]          Show relay connection and per-project sync status
+cork sync disconnect               Remove saved relay connection settings
+cork push [--all] [--json]         Alias for cork sync --push-only
 ```
+
+---
+
+## Mobile PWA & Sync
+
+Browse all registered projects and capture or complete tasks on your phone even when your workstation is powered off. Your local `.cork/backlog.jsonc` stays the single source of truth; the relay only mirrors board snapshots and queues atomic mobile operations (`ADD_TASK`, `UPDATE_TASK`, `COMPLETE_TASK`, `DELETE_TASK`) until your computer pulls and acknowledges them.
+
+### Option 1: Built-in Self-Hosted Relay + Tailscale (Recommended)
+
+1. Start the built-in relay on an always-on machine (Raspberry Pi, NAS, home server) and expose it over HTTPS with Tailscale Serve (required for installing the PWA on iOS/Android, with zero open internet ports):
+
+   ```bash
+   cork relay --port 4180 --public-url https://your-machine.your-tailnet.ts.net
+   tailscale serve --bg 4180
+   ```
+
+2. Pair your workstation using the printed setup command:
+
+   ```bash
+   cork sync setup --url https://your-machine.your-tailnet.ts.net --token <TOKEN>
+   cork sync --all
+   ```
+
+3. Open the printed `#pair=...` URL on your phone and tap **Add to Home Screen** (or **Install App**).
+
+### Option 2: Docker
+
+Use [`deploy/docker/docker-compose.yml`](deploy/docker/docker-compose.yml) to run `cork relay` in a container with persistent volume storage at `/data`.
+
+### Option 3: Serverless (Cloudflare Workers + D1)
+
+For zero server maintenance on Cloudflare's free tier, see [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md).
 
 ---
 
@@ -125,6 +166,7 @@ cork init-agent [file] [--update]  Add or update cork instructions for coding ag
 - `<project>/.cork/backlog.jsonc` — Active categories and open tasks (safe to commit to git).
 - `<project>/.cork/archive.json` — Completed task history.
 - `~/.cork/projects.json` (or `$CORK_HOME/projects.json`) — Global registry of projects opened with `cork`.
+- `~/.cork/sync.json` & `~/.cork/sync-state.json` — Relay credentials, auto-sync preference, and idempotent operation state.
 
 ---
 

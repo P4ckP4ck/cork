@@ -46,6 +46,7 @@ export interface RegisteredProject {
   path: string;
   name: string;
   lastOpenedAt: string;
+  projectId?: string;
 }
 
 export interface ProjectRegistry {
@@ -60,6 +61,7 @@ export interface ProjectSummary {
   exists: boolean;
   hasBoard: boolean;
   openCount: number;
+  projectId?: string;
 }
 
 export interface RunningServerInfo {
@@ -80,4 +82,97 @@ export interface AgentInjectResult {
   file: string;
   status: 'added' | 'updated' | 'already_present' | 'error';
   error?: string;
+}
+
+export type SyncOpType = 'ADD_TASK' | 'UPDATE_TASK' | 'COMPLETE_TASK' | 'DELETE_TASK';
+
+export interface AddTaskOpPayload {
+  tempId: string;
+  title: string;
+  categoryId?: string;
+  categoryName?: string;
+  priority?: Priority;
+  description?: string;
+}
+
+export interface UpdateTaskOpPayload {
+  taskId: string;
+  title?: string;
+  description?: string;
+  priority?: Priority;
+  categoryId?: string;
+  categoryName?: string;
+  done?: boolean;
+}
+
+export interface CompleteTaskOpPayload {
+  taskId: string;
+  keep?: boolean;
+}
+
+export interface DeleteTaskOpPayload {
+  taskId: string;
+}
+
+export type SyncOpPayload =
+  | AddTaskOpPayload
+  | UpdateTaskOpPayload
+  | CompleteTaskOpPayload
+  | DeleteTaskOpPayload;
+
+export interface SyncOperation {
+  opId: string;
+  projectId: string;
+  type: SyncOpType;
+  createdAt: string;
+  payload: SyncOpPayload;
+}
+
+export interface RelayProjectSnapshot {
+  projectId: string;
+  projectName: string;
+  syncedAt: string;
+  board: ActiveBoard;
+}
+
+export interface RelayStateResponse {
+  projects: RelayProjectSnapshot[];
+  pendingOps: SyncOperation[];
+  serverTime: string;
+}
+
+export interface SyncConfig {
+  version: 1;
+  relayUrl: string;
+  token: string;
+  autoSync: boolean;
+}
+
+export interface ProjectSyncState {
+  projectId: string;
+  lastSyncedAt: string;
+  appliedOpIds: string[];
+  tempIdMap: Record<string, string>;
+}
+
+export interface SyncStateStore {
+  version: 1;
+  projects: Record<string, ProjectSyncState>;
+}
+
+export interface ProjectSyncResult {
+  projectId: string;
+  projectPath: string;
+  projectName: string;
+  appliedCount: number;
+  skippedCount: number;
+  ackedCount: number;
+  pushed: boolean;
+  warnings: string[];
+}
+
+export interface SyncAllResult {
+  synced: ProjectSyncResult[];
+  skippedMissing: string[];
+  errors: Array<{ projectPath: string; error: string }>;
 }

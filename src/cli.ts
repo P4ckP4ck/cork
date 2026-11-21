@@ -5,9 +5,17 @@ import {
   injectAgentInstructions,
 } from './agent-instructions.js';
 import { normalizeProjectPath, probeRunningServer, registerProject } from './registry.js';
+import { startRelayServer } from './relay.js';
 import { openBrowser, startServer } from './server.js';
 import { BoardStorage } from './storage.js';
-import { Actor, AgentInjectResult, Priority } from './types.js';
+import {
+  clearSyncConfig,
+  getSyncStatus,
+  setupSync,
+  syncAllProjects,
+  syncProject,
+} from './sync.js';
+import { Actor, AgentInjectResult, Priority, ProjectSyncResult } from './types.js';
 
 const BOOLEAN_FLAGS = new Set([
   'help',
@@ -19,6 +27,10 @@ const BOOLEAN_FLAGS = new Set([
   'archive',
   'keep',
   'update',
+  'all',
+  'push-only',
+  'pull-only',
+  'no-auto-sync',
 ]);
 
 function parseArgs(argv: string[]) {
@@ -83,6 +95,72 @@ function formatInjectResult(result: AgentInjectResult): string {
       return `Instructions already present in ${result.file}.`;
     case 'error':
       return `Error updating ${result.file}: ${result.error || 'Unknown error'}`;
+  }
+}
+
+function formatSyncProjectResult(res: ProjectSyncResult): string {
+  const parts: string[] = [];
+  if (res.appliedCount > 0) parts.push(`applied ${res.appliedCount} op(s)`);
+  if (res.skippedCount > 0) parts.push(`skipped ${res.skippedCount}`);
+  if (res.pushed) parts.push('pushed snapshot');
+  if (parts.length === 0) parts.push('up to date');
+  return `${res.projectName} (${res.projectId}): ${parts.join(', ')}`;
+}
+
+async function runSyncCommand(
+  cwd: string,
+  storage: BoardStorage,
+  flags: Record<string, string | boolean>,
+  forcePushOnly = false
+): Promise<void> {
+  const pushOnly = forcePushOnly || Boolean(flags['push-only']);
+  const pullOnly = Boolean(flags['pull-only']);
+  if (pushOnly && pullOnly) {
+    console.error('Error: --push-only and --pull-only cannot be used together.');
+    process.exit(1);
+  }
+
+  const jsonOutput = Boolean(flags['json']);
+  if (flags['all']) {
+    const result = await syncAllProjects({ pushOnly, pullOnly });
+    if (jsonOutput) {
+      console.log(JSON.stringify(result));
+      if (result.errors.length > 0) process.exit(1);
+      return;
+    }
+
+    if (result.synced.length === 0 && result.errors.length === 0) {
+      console.log('No registered projects with a cork board to sync.');
+    } else {
+      for (const item of result.synced) {
+        console.log(`  ✔ ${formatSyncProjectResult(item)}`);
+        for (const w of item.warnings) {
+          console.warn(`    ! ${w}`);
+        }
+      }
+    }
+    if (result.skippedMissing.length > 0) {
+      console.log(`Skipped ${result.skippedMissing.length} missing project path(s).`);
+    }
+    if (result.errors.length > 0) {
+      for (const err of result.errors) {
+        console.error(`  ✖ ${err.projectPath}: ${err.error}`);
+      }
+      process.exit(1);
+    }
+    return;
+  }
+
+  storage.ensureInitialized();
+  tryRegisterCurrentProject();
+  const result = await syncProject(cwd, { pushOnly, pullOnly });
+  if (jsonOutput) {
+    console.log(JSON.stringify(result));
+    return;
+  }
+  console.log(formatSyncProjectResult(result));
+  for (const w of result.warnings) {
+    console.warn(`  ! ${w}`);
   }
 }
 
@@ -348,6 +426,124 @@ async function main() {
       break;
     }
 
+    case 'relay': {
+      const portRaw = getFlag(flags, 'port', 'p') ?? process.env.CORK_RELAY_PORT;
+      let port = 4180;
+      if (portRaw !== undefined) {
+        const parsed = Number(portRaw);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+          console.error(`Error: Invalid port "${portRaw}".`);
+          process.exit(1);
+        }
+        port = parsed;
+      }
+      const host = getFlag(flags, 'host') ?? process.env.CORK_RELAY_HOST ?? '127.0.0.1';
+      const dataDir = getFlag(flags, 'data', 'd') ?? process.env.CORK_RELAY_DATA;
+      const token = getFlag(flags, 'token', 't') ?? process.env.CORK_RELAY_TOKEN;
+      const publicUrl = getFlag(flags, 'public-url') ?? process.env.CORK_RELAY_PUBLIC_URL;
+
+      const handle = await startRelayServer({
+        port,
+        host,
+        dataDir,
+        token,
+        publicUrl,
+      });
+
+      const shutdown = () => {
+        void handle.close().finally(() => process.exit(0));
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+      break;
+    }
+
+    case 'sync': {
+      const sub = positional[1];
+      if (sub === 'setup' || sub === 'login') {
+        const url = getFlag(flags, 'url', 'u') || positional[2];
+        const token = getFlag(flags, 'token', 't') || positional[3];
+        if (!url || !token) {
+          console.error(
+            'Error: --url and --token are required. Example: cork sync setup --url https://... --token <secret>'
+          );
+          process.exit(1);
+        }
+        const autoSync = !Boolean(flags['no-auto-sync']);
+        const res = await setupSync(url, token, autoSync);
+        if (flags['json']) {
+          console.log(
+            JSON.stringify({
+              ok: true,
+              relayUrl: res.config.relayUrl,
+              autoSync: res.config.autoSync,
+              remoteProjects: res.state.projects.length,
+              pendingOps: res.state.pendingOps.length,
+              pairingUrl: res.pairingUrl,
+            })
+          );
+          return;
+        }
+        console.log(`Connected to cork relay: ${res.config.relayUrl}`);
+        console.log(`Auto-sync:        ${res.config.autoSync ? 'enabled' : 'disabled'}`);
+        console.log(`Remote projects:  ${res.state.projects.length}`);
+        console.log(`Pending mobile ops: ${res.state.pendingOps.length}`);
+        console.log(`\nMobile pairing URL (open on phone):\n  ${res.pairingUrl}`);
+        return;
+      }
+
+      if (sub === 'status') {
+        const status = await getSyncStatus();
+        if (flags['json']) {
+          console.log(JSON.stringify(status));
+          return;
+        }
+        if (!status.configured || !status.config) {
+          console.log('Sync is not configured. Run "cork sync setup --url <url> --token <token>".');
+          return;
+        }
+        console.log(`Relay URL:       ${status.config.relayUrl}`);
+        console.log(`Auto-sync:       ${status.config.autoSync ? 'enabled' : 'disabled'}`);
+        console.log(
+          `Relay status:    ${status.relayReachable ? 'reachable' : `unreachable (${status.relayError || 'error'})`}`
+        );
+        console.log(`Remote projects: ${status.remoteProjectCount}`);
+        console.log(`Pending ops:     ${status.pendingOpsTotal}`);
+        if (status.projects.length > 0) {
+          console.log('\nRegistered projects:');
+          for (const p of status.projects) {
+            const stateLabel = !p.exists
+              ? 'missing'
+              : !p.hasBoard
+                ? 'no board'
+                : `${p.openCount} open`;
+            const syncLabel = p.lastSyncedAt ? `last sync ${p.lastSyncedAt}` : 'never synced';
+            const pendingLabel = p.pendingOpsCount > 0 ? `, ${p.pendingOpsCount} pending` : '';
+            console.log(`  - ${p.name} [${p.projectId || 'unassigned'}]: ${stateLabel}, ${syncLabel}${pendingLabel}`);
+          }
+        }
+        return;
+      }
+
+      if (sub === 'disconnect') {
+        const removed = clearSyncConfig();
+        if (flags['json']) {
+          console.log(JSON.stringify({ ok: true, removed }));
+          return;
+        }
+        console.log(removed ? 'Disconnected from cork relay.' : 'Sync was not configured.');
+        return;
+      }
+
+      await runSyncCommand(cwd, storage, flags, false);
+      break;
+    }
+
+    case 'push': {
+      await runSyncCommand(cwd, storage, flags, true);
+      break;
+    }
+
     default:
       console.log(`Usage:
   cork [serve] [--port <n>] [--no-open] [--standalone]
@@ -365,7 +561,16 @@ async function main() {
   cork rm <id>                       Delete task from backlog or archive
   cork archived [--search "..."] [--json]
                                      Search/list archived tasks (alias: history)
-  cork init-agent [file] [--update]  Add or update cork instructions for coding agents`);
+  cork init-agent [file] [--update]  Add or update cork instructions for coding agents
+  cork relay [--port <n>] [--host <addr>] [--data <dir>] [--token <secret>] [--public-url <url>]
+                                     Start self-hosted Mobile PWA & sync relay server
+  cork sync setup --url <url> --token <token> [--no-auto-sync]
+                                     Configure connection to a cork relay server
+  cork sync [--all] [--push-only] [--pull-only] [--json]
+                                     Pull mobile ops and push project snapshot(s)
+  cork sync status [--json]          Show relay connection and per-project sync status
+  cork sync disconnect               Remove saved relay connection settings
+  cork push [--all] [--json]         Alias for cork sync --push-only`);
   }
 }
 

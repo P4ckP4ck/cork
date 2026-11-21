@@ -1,0 +1,1184 @@
+/* Mobile PWA UI Controller */
+
+(function () {
+  const store = createMobileSyncStore();
+  let config = store.getConfig();
+  let cachedState = store.getCachedState();
+  let outbox = store.getOutbox();
+  let themePref = store.getTheme();
+
+  let activeProjectId = null;
+  let activeCategoryByProject = Object.create(null);
+  let lastQuickAddProjectId = null;
+  let searchQuery = '';
+  let isSyncing = false;
+  let isOnline = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+  let activeSheet = null; // { kind: 'quick-add' | 'edit' | 'settings', ... }
+  let pairingError = '';
+  let toastTimer = null;
+  const retractedOpIds = new Set();
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function resolveTheme(pref) {
+    if (pref === 'dark' || pref === 'light') return pref;
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+    return 'light';
+  }
+
+  function applyTheme(pref) {
+    themePref = pref || 'system';
+    store.saveTheme(themePref);
+    const resolved = resolveTheme(themePref);
+    document.documentElement.setAttribute('data-theme', resolved);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', resolved === 'dark' ? '#141720' : '#5e6ad2');
+    }
+  }
+
+  function getClient(cfg) {
+    const active = cfg || config;
+    if (!active) return null;
+    return new MobileRelayClient(active.relayUrl, active.token);
+  }
+
+  function getMergedProjects() {
+    const snapshots = Array.isArray(cachedState.projects) ? cachedState.projects : [];
+    const relayOps = Array.isArray(cachedState.pendingOps) ? cachedState.pendingOps : [];
+    return snapshots
+      .map((snap) => mergeSnapshotWithOps(snap, relayOps, outbox))
+      .sort((a, b) => {
+        const nameA = String(a.projectName || a.projectId || '').toLowerCase();
+        const nameB = String(b.projectName || b.projectId || '').toLowerCase();
+        return nameA.localeCompare(nameB);
+      });
+  }
+
+  function getActiveProject(mergedProjects) {
+    if (!activeProjectId) return null;
+    return mergedProjects.find((p) => p.projectId === activeProjectId) || null;
+  }
+
+  function showToast(message, actionLabel, actionHandler, durationMs) {
+    const wrap = document.getElementById('toast-wrap');
+    if (!wrap) return;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    wrap.innerHTML = '';
+
+    const el = document.createElement('div');
+    el.className = 'toast';
+    const textSpan = document.createElement('span');
+    textSpan.textContent = message;
+    el.appendChild(textSpan);
+
+    if (actionLabel && typeof actionHandler === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action';
+      btn.textContent = actionLabel;
+      btn.addEventListener('click', () => {
+        wrap.innerHTML = '';
+        if (toastTimer) {
+          clearTimeout(toastTimer);
+          toastTimer = null;
+        }
+        actionHandler();
+      });
+      el.appendChild(btn);
+    }
+
+    wrap.appendChild(el);
+    toastTimer = setTimeout(() => {
+      wrap.innerHTML = '';
+      toastTimer = null;
+    }, durationMs || 3500);
+  }
+
+  async function flushOutboxAndSync(silent) {
+    const client = getClient();
+    if (!client || isSyncing) return false;
+    isSyncing = true;
+    renderHeader();
+
+    try {
+      outbox = store.getOutbox();
+      if (outbox.length > 0) {
+        await client.pushOps(outbox);
+        outbox = [];
+        store.saveOutbox([]);
+      }
+      const freshState = await client.fetchState();
+      cachedState = freshState;
+      store.saveCachedState(freshState);
+      isOnline = true;
+      isSyncing = false;
+      renderAll();
+      if (!silent) {
+        showToast('Synced with relay', null, null, 2000);
+      }
+      return true;
+    } catch (err) {
+      isSyncing = false;
+      if (err && err.status === 401) {
+        showToast('Authentication failed — check token in Settings', null, null, 4500);
+      } else {
+        isOnline = false;
+        if (!silent) {
+          showToast('Offline — changes queued locally', null, null, 3000);
+        }
+      }
+      renderAll();
+      return false;
+    }
+  }
+
+  async function enqueueOp(op) {
+    outbox = store.enqueueOutbox(op);
+    renderAll();
+
+    const client = getClient();
+    if (!client) return;
+    try {
+      await client.pushOps([op]);
+      store.removeOutboxById(op.opId);
+      outbox = store.getOutbox();
+      if (retractedOpIds.has(op.opId)) {
+        void client.retractOp(op.opId).catch(() => {});
+        isOnline = true;
+        renderAll();
+        return;
+      }
+      // Optimistically reflect op inside cachedState.pendingOps too
+      const pendingOps = Array.isArray(cachedState.pendingOps) ? [...cachedState.pendingOps] : [];
+      if (!pendingOps.some((p) => p.opId === op.opId)) {
+        pendingOps.push(op);
+        cachedState = { ...cachedState, pendingOps };
+        store.saveCachedState(cachedState);
+      }
+      isOnline = true;
+      renderAll();
+    } catch {
+      isOnline = false;
+      renderAll();
+    }
+  }
+
+  async function retractCompletedOp(op) {
+    retractedOpIds.add(op.opId);
+    const removedLocally = store.removeOutboxById(op.opId);
+    outbox = store.getOutbox();
+    if (Array.isArray(cachedState.pendingOps)) {
+      cachedState = {
+        ...cachedState,
+        pendingOps: cachedState.pendingOps.filter((p) => p.opId !== op.opId),
+      };
+      store.saveCachedState(cachedState);
+    }
+    renderAll();
+
+    const client = getClient();
+    if (!client) {
+      return;
+    }
+    try {
+      await client.retractOp(op.opId);
+      await flushOutboxAndSync(true);
+    } catch (err) {
+      if (err && err.status === 404) {
+        if (!removedLocally) {
+          showToast('Already synced by laptop', null, null, 3000);
+          await flushOutboxAndSync(true);
+        }
+      } else if (!removedLocally) {
+        showToast('Could not undo while offline', null, null, 3000);
+      }
+    }
+  }
+
+  function completeTaskWithUndo(projectId, task) {
+    const op = {
+      opId: generateOpId(),
+      projectId,
+      type: 'COMPLETE_TASK',
+      createdAt: new Date().toISOString(),
+      payload: { taskId: task.id },
+    };
+    void enqueueOp(op);
+    showToast(
+      'Completed: ' + task.title,
+      'Undo',
+      () => {
+        void retractCompletedOp(op);
+      },
+      5000
+    );
+  }
+
+  /* Rendering */
+  function renderHeader() {
+    const header = document.getElementById('app-header');
+    if (!header) return;
+
+    const merged = getMergedProjects();
+    const project = getActiveProject(merged);
+    const totalPending =
+      outbox.length +
+      (Array.isArray(cachedState.pendingOps)
+        ? cachedState.pendingOps.filter((p) => !outbox.some((o) => o.opId === p.opId)).length
+        : 0);
+
+    let statusClass = 'status-pill';
+    let statusText = 'Synced';
+    if (!isOnline) {
+      statusClass += ' offline';
+      statusText = outbox.length > 0 ? outbox.length + ' queued' : 'Offline';
+    } else if (totalPending > 0) {
+      statusClass += ' pending';
+      statusText = totalPending + ' pending';
+    }
+
+    const syncIcon =
+      '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
+      '<path d="M20 12a8 8 0 0 1-14.9 4M4 12A8 8 0 0 1 18.9 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>' +
+      '<path d="M19 4v4h-4M5 20v-4h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '</svg>';
+
+    const gearIcon =
+      '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
+      '<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/>' +
+      '<path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z" stroke="currentColor" stroke-width="1.6"/>' +
+      '</svg>';
+
+    if (!config) {
+      header.innerHTML =
+        '<div class="header-left">' +
+        '  <div class="brand">' +
+        '    <span class="logo-mark" aria-hidden="true">' +
+        '      <svg width="15" height="15" viewBox="0 0 16 16" fill="none">' +
+        '        <rect x="2" y="2.5" width="3.2" height="11" rx="1" fill="currentColor"/>' +
+        '        <rect x="6.4" y="2.5" width="3.2" height="7.5" rx="1" fill="currentColor" opacity="0.85"/>' +
+        '        <rect x="10.8" y="2.5" width="3.2" height="9.5" rx="1" fill="currentColor" opacity="0.7"/>' +
+        '      </svg>' +
+        '    </span>' +
+        '    <span>cork</span>' +
+        '  </div>' +
+        '</div>' +
+        '<div class="header-right">' +
+        '  <button type="button" class="icon-btn" data-action="toggle-theme" title="Toggle theme">' +
+        (resolveTheme(themePref) === 'dark' ? '☀' : '☾') +
+        '  </button>' +
+        '</div>';
+      return;
+    }
+
+    if (project) {
+      header.innerHTML =
+        '<div class="header-left">' +
+        '  <button type="button" class="icon-btn" data-action="back-hub" aria-label="All projects">' +
+        '    <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M15 18l-6-6 6-6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+        '  </button>' +
+        '  <div class="header-title-wrap">' +
+        '    <div class="header-project-title">' + esc(project.projectName || project.projectId) + '</div>' +
+        '    <div class="header-sub">Synced ' + esc(formatRelativeTime(project.syncedAt)) + '</div>' +
+        '  </div>' +
+        '</div>' +
+        '<div class="header-right">' +
+        '  <span class="' + statusClass + '"><span class="status-dot"></span>' + esc(statusText) + '</span>' +
+        '  <button type="button" class="icon-btn' + (isSyncing ? ' spinning' : '') + '" data-action="refresh" aria-label="Refresh">' + syncIcon + '</button>' +
+        '  <button type="button" class="icon-btn" data-action="open-settings" aria-label="Settings">' + gearIcon + '</button>' +
+        '</div>';
+      return;
+    }
+
+    header.innerHTML =
+      '<div class="header-left">' +
+      '  <div class="brand">' +
+      '    <span class="logo-mark" aria-hidden="true">' +
+      '      <svg width="15" height="15" viewBox="0 0 16 16" fill="none">' +
+      '        <rect x="2" y="2.5" width="3.2" height="11" rx="1" fill="currentColor"/>' +
+      '        <rect x="6.4" y="2.5" width="3.2" height="7.5" rx="1" fill="currentColor" opacity="0.85"/>' +
+      '        <rect x="10.8" y="2.5" width="3.2" height="9.5" rx="1" fill="currentColor" opacity="0.7"/>' +
+      '      </svg>' +
+      '    </span>' +
+      '    <span>cork</span>' +
+      '  </div>' +
+      '</div>' +
+      '<div class="header-right">' +
+      '  <span class="' + statusClass + '"><span class="status-dot"></span>' + esc(statusText) + '</span>' +
+      '  <button type="button" class="icon-btn' + (isSyncing ? ' spinning' : '') + '" data-action="refresh" aria-label="Refresh">' + syncIcon + '</button>' +
+      '  <button type="button" class="icon-btn" data-action="open-settings" aria-label="Settings">' + gearIcon + '</button>' +
+      '</div>';
+  }
+
+  function renderTaskCardHtml(projectId, task, projectLabel) {
+    const prio = task.priority || 'normal';
+    const cloudIcon =
+      '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
+      '<path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 4 4 0 0 0 7 18z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>' +
+      '</svg>';
+
+    return (
+      '<div class="task-swipe-wrap" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '">' +
+      '  <div class="task-swipe-underlay" aria-hidden="true">' +
+      '    <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M5 13l4 4L19 7" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+      '    <span>Complete</span>' +
+      '  </div>' +
+      '  <div class="task-card prio-' + esc(prio) + '" data-action="open-edit" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '">' +
+      '    <button type="button" class="task-check-btn' + (task.done ? ' done' : '') + '" data-action="complete-task" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '" aria-label="Mark task done">' +
+      (task.done ? '✓' : '') +
+      '    </button>' +
+      '    <div class="task-body">' +
+      '      <div class="task-title' + (task.done ? ' done' : '') + '">' + esc(task.title) + '</div>' +
+      (task.description ? '<div class="task-desc">' + esc(task.description) + '</div>' : '') +
+      '      <div class="task-meta">' +
+      '        <span class="meta-pill prio-' + esc(prio) + '">' + esc(prio) + '</span>' +
+      (projectLabel ? '<span class="meta-pill project">' + esc(projectLabel) + '</span>' : '') +
+      (task.createdBy === 'agent' ? '<span class="meta-pill agent">agent</span>' : '') +
+      (task.pendingSync ? '<span class="meta-pill cloud">' + cloudIcon + ' Pending sync</span>' : '') +
+      '      </div>' +
+      '    </div>' +
+      '  </div>' +
+      '</div>'
+    );
+  }
+
+  function renderPairingGate(main) {
+    main.innerHTML =
+      '<div class="pairing-card">' +
+      '  <h1>Connect to cork relay</h1>' +
+      '  <p>Enter your relay bearer token (or scan/open the pairing link printed by <code>cork relay</code>).</p>' +
+      '  <form id="pairing-form" class="field-group">' +
+      '    <div class="field-group">' +
+      '      <label class="field-label" for="pair-url">Relay URL (optional if same host)</label>' +
+      '      <input id="pair-url" class="input" type="url" placeholder="Same origin (leave empty)" value="" />' +
+      '    </div>' +
+      '    <div class="field-group">' +
+      '      <label class="field-label" for="pair-token">API Token</label>' +
+      '      <input id="pair-token" class="input" type="password" placeholder="Paste token from cork relay" required autocomplete="off" />' +
+      '    </div>' +
+      (pairingError ? '<div class="error-text">' + esc(pairingError) + '</div>' : '') +
+      '    <button type="submit" class="btn btn-primary btn-full">Connect</button>' +
+      '  </form>' +
+      '  <div class="pairing-hint">Tip: Run `cork relay` on your server and open the #pair=... URL on your phone for 1-tap setup.</div>' +
+      '</div>';
+  }
+
+  function renderHub(main, merged) {
+    const q = searchQuery.trim().toLowerCase();
+
+    let bannerHtml = '';
+    if (outbox.length > 0) {
+      bannerHtml =
+        '<div class="sync-banner' + (!isOnline ? ' offline' : '') + '">' +
+        '  <span>' + outbox.length + ' offline change(s) waiting to upload</span>' +
+        '  <button type="button" class="sync-banner-btn" data-action="refresh">Retry</button>' +
+        '</div>';
+    } else if (!isOnline) {
+      bannerHtml =
+        '<div class="sync-banner offline">' +
+        '  <span>Offline — showing cached projects</span>' +
+        '  <button type="button" class="sync-banner-btn" data-action="refresh">Reconnect</button>' +
+        '</div>';
+    }
+
+    let contentHtml = '';
+    if (q) {
+      const matches = [];
+      for (const proj of merged) {
+        const tasks = (proj.board && proj.board.tasks) || [];
+        for (const t of tasks) {
+          if (t.done) continue;
+          const hay = (t.title + '\n' + (t.description || '') + '\n' + t.id).toLowerCase();
+          if (hay.includes(q)) {
+            matches.push({ proj, task: t });
+          }
+        }
+      }
+
+      if (matches.length === 0) {
+        contentHtml =
+          '<div class="empty-state">' +
+          '  <h2>No matching tasks</h2>' +
+          '  <p>Try another keyword across your synced projects.</p>' +
+          '</div>';
+      } else {
+        contentHtml =
+          '<div class="section-label">Search results (' + matches.length + ')</div>' +
+          '<div class="task-list">' +
+          matches
+            .map((m) =>
+              renderTaskCardHtml(
+                m.proj.projectId,
+                m.task,
+                m.proj.projectName || m.proj.projectId
+              )
+            )
+            .join('') +
+          '</div>';
+      }
+    } else if (merged.length === 0) {
+      contentHtml =
+        '<div class="empty-state">' +
+        '  <h2>No synced projects yet</h2>' +
+        '  <p>On your computer, run <code>cork sync setup</code> and <code>cork sync --all</code> to push your boards here.</p>' +
+        '</div>';
+    } else {
+      contentHtml =
+        '<div class="section-label">Projects (' + merged.length + ')</div>' +
+        '<div class="project-cards">' +
+        merged
+          .map((proj) => {
+            const cats = (proj.board && proj.board.categories) || [];
+            const tasks = (proj.board && proj.board.tasks) || [];
+            const catChips = cats
+              .map((c) => {
+                const cnt = tasks.filter((t) => !t.done && t.categoryId === c.id).length;
+                return '<span class="cat-chip">' + esc(c.name) + ' · ' + cnt + '</span>';
+              })
+              .join('');
+            return (
+              '<button type="button" class="project-card" data-action="open-project" data-project-id="' + esc(proj.projectId) + '">' +
+              '  <div class="project-card-top">' +
+              '    <div>' +
+              '      <div class="project-card-name">' + esc(proj.projectName || proj.projectId) + '</div>' +
+              '      <div class="project-card-time">Synced ' + esc(formatRelativeTime(proj.syncedAt)) + '</div>' +
+              '    </div>' +
+              '    <div class="project-card-badges">' +
+              (proj.pendingCount > 0
+                ? '<span class="badge badge-pending">' + proj.pendingCount + ' pending</span>'
+                : '') +
+              (proj.highCount > 0
+                ? '<span class="badge badge-high">' + proj.highCount + ' high</span>'
+                : '') +
+              '      <span class="badge badge-open">' + proj.openCount + ' open</span>' +
+              '    </div>' +
+              '  </div>' +
+              (catChips ? '<div class="project-card-cats">' + catChips + '</div>' : '') +
+              '</button>'
+            );
+          })
+          .join('') +
+        '</div>';
+    }
+
+    main.innerHTML =
+      '<div class="hub-controls">' +
+      '  <div class="search-box">' +
+      '    <span class="search-box-icon" aria-hidden="true">' +
+      '      <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+      '    </span>' +
+      '    <input id="hub-search-input" class="search-input" type="search" placeholder="Search tasks across all projects..." value="' + esc(searchQuery) + '" />' +
+      (searchQuery
+        ? '<button type="button" class="search-clear-btn" data-action="clear-search" aria-label="Clear search">×</button>'
+        : '') +
+      '  </div>' +
+      bannerHtml +
+      '</div>' +
+      contentHtml;
+  }
+
+  function renderProjectView(main, project) {
+    const categories = (project.board && project.board.categories) || [];
+    const tasks = (project.board && project.board.tasks) || [];
+    let currentCatId = activeCategoryByProject[project.projectId];
+    if (!currentCatId || !categories.some((c) => c.id === currentCatId)) {
+      currentCatId = categories[0] ? categories[0].id : null;
+      if (currentCatId) activeCategoryByProject[project.projectId] = currentCatId;
+    }
+
+    const tabsHtml = categories
+      .map((cat) => {
+        const count = tasks.filter((t) => !t.done && t.categoryId === cat.id).length;
+        const isActive = cat.id === currentCatId;
+        return (
+          '<button type="button" class="cat-tab' + (isActive ? ' active' : '') + '" data-action="select-cat" data-cat-id="' + esc(cat.id) + '">' +
+          '  <span>' + esc(cat.name) + '</span>' +
+          '  <span class="cat-tab-count">' + count + '</span>' +
+          '</button>'
+        );
+      })
+      .join('');
+
+    const catTasks = tasks.filter((t) => t.categoryId === currentCatId);
+    const listHtml =
+      catTasks.length === 0
+        ? '<div class="empty-state"><h2>All clear here</h2><p>Tap + below to add a task to this category.</p></div>'
+        : '<div class="task-list">' +
+          catTasks.map((t) => renderTaskCardHtml(project.projectId, t, '')).join('') +
+          '</div>';
+
+    main.innerHTML =
+      '<div class="cat-tabs-bar" role="tablist">' + tabsHtml + '</div>' +
+      listHtml;
+
+    const activeTabEl = main.querySelector('.cat-tab.active');
+    if (activeTabEl && typeof activeTabEl.scrollIntoView === 'function') {
+      try {
+        activeTabEl.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+      } catch {
+        // ignore smooth scroll options unsupported
+      }
+    }
+  }
+
+  function renderMain() {
+    const main = document.getElementById('app-main');
+    const fab = document.getElementById('fab-add');
+    if (!main) return;
+
+    if (!config) {
+      if (fab) fab.classList.add('hidden');
+      renderPairingGate(main);
+      return;
+    }
+
+    const merged = getMergedProjects();
+    if (fab) {
+      fab.classList.toggle('hidden', merged.length === 0);
+    }
+
+    const project = getActiveProject(merged);
+    if (activeProjectId && !project) {
+      activeProjectId = null;
+    }
+
+    if (project) {
+      renderProjectView(main, project);
+    } else {
+      renderHub(main, merged);
+    }
+  }
+
+  function renderSheet() {
+    const backdrop = document.getElementById('sheet-backdrop');
+    const panel = document.getElementById('sheet-panel');
+    if (!backdrop || !panel) return;
+
+    if (!activeSheet) {
+      backdrop.classList.add('hidden');
+      backdrop.setAttribute('aria-hidden', 'true');
+      panel.innerHTML = '';
+      return;
+    }
+
+    backdrop.classList.remove('hidden');
+    backdrop.setAttribute('aria-hidden', 'false');
+
+    const merged = getMergedProjects();
+
+    if (activeSheet.kind === 'quick-add') {
+      const selectedProj =
+        merged.find((p) => p.projectId === activeSheet.projectId) || merged[0] || null;
+      const cats = (selectedProj && selectedProj.board && selectedProj.board.categories) || [];
+      if (selectedProj && !cats.some((c) => c.id === activeSheet.categoryId)) {
+        activeSheet.categoryId = cats[0] ? cats[0].id : '';
+      }
+
+      panel.innerHTML =
+        '<div class="sheet-handle"></div>' +
+        '<div class="sheet-header">' +
+        '  <div class="sheet-title">Quick Add Task</div>' +
+        '  <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">×</button>' +
+        '</div>' +
+        '<form id="quick-add-form" class="field-group">' +
+        '  <div class="field-group">' +
+        '    <label class="field-label" for="qa-project">Project</label>' +
+        '    <select id="qa-project" class="select">' +
+        merged
+          .map(
+            (p) =>
+              '<option value="' + esc(p.projectId) + '"' +
+              (selectedProj && p.projectId === selectedProj.projectId ? ' selected' : '') +
+              '>' + esc(p.projectName || p.projectId) + '</option>'
+          )
+          .join('') +
+        '    </select>' +
+        '  </div>' +
+        '  <div class="field-group">' +
+        '    <label class="field-label">Category</label>' +
+        '    <div class="pill-row">' +
+        cats
+          .map(
+            (c) =>
+              '<button type="button" class="choice-pill' +
+              (c.id === activeSheet.categoryId ? ' active' : '') +
+              '" data-action="sheet-cat" data-cat-id="' + esc(c.id) + '">' + esc(c.name) + '</button>'
+          )
+          .join('') +
+        '    </div>' +
+        '  </div>' +
+        '  <div class="field-group">' +
+        '    <label class="field-label" for="qa-title">Title</label>' +
+        '    <input id="qa-title" class="input" type="text" placeholder="What needs doing? (!high / !low)" value="' + esc(activeSheet.title || '') + '" required />' +
+        '  </div>' +
+        '  <div class="field-group">' +
+        '    <label class="field-label">Priority</label>' +
+        '    <div class="pill-row">' +
+        ['low', 'normal', 'high']
+          .map(
+            (p) =>
+              '<button type="button" class="choice-pill' +
+              (activeSheet.priority === p ? ' active-' + p : '') +
+              '" data-action="sheet-prio" data-prio="' + p + '">' + p + '</button>'
+          )
+          .join('') +
+        '    </div>' +
+        '  </div>' +
+        '  <div class="field-group">' +
+        '    <label class="field-label" for="qa-desc">Details (optional)</label>' +
+        '    <textarea id="qa-desc" class="textarea" placeholder="Extra context for you or your agent...">' + esc(activeSheet.description || '') + '</textarea>' +
+        '  </div>' +
+        '  <div class="sheet-actions">' +
+        '    <button type="button" class="btn" data-action="close-sheet">Cancel</button>' +
+        '    <button type="submit" class="btn btn-primary">Add Task</button>' +
+        '  </div>' +
+        '</form>';
+
+      setTimeout(() => {
+        const titleEl = document.getElementById('qa-title');
+        if (titleEl && !activeSheet.skipFocus) titleEl.focus();
+      }, 40);
+      return;
+    }
+
+    if (activeSheet.kind === 'edit') {
+      const proj = merged.find((p) => p.projectId === activeSheet.projectId);
+      const cats = (proj && proj.board && proj.board.categories) || [];
+      panel.innerHTML =
+        '<div class="sheet-handle"></div>' +
+        '<div class="sheet-header">' +
+        '  <div class="sheet-title">Edit Task · ' + esc(activeSheet.taskId) + '</div>' +
+        '  <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">×</button>' +
+        '</div>' +
+        '<form id="edit-task-form" class="field-group">' +
+        '  <div class="field-group">' +
+        '    <label class="field-label" for="ed-title">Title</label>' +
+        '    <input id="ed-title" class="input" type="text" value="' + esc(activeSheet.title) + '" required />' +
+        '  </div>' +
+        '  <div class="field-group">' +
+        '    <label class="field-label">Category</label>' +
+        '    <div class="pill-row">' +
+        cats
+          .map(
+            (c) =>
+              '<button type="button" class="choice-pill' +
+              (c.id === activeSheet.categoryId ? ' active' : '') +
+              '" data-action="sheet-cat" data-cat-id="' + esc(c.id) + '">' + esc(c.name) + '</button>'
+          )
+          .join('') +
+        '    </div>' +
+        '  </div>' +
+        '  <div class="field-group">' +
+        '    <label class="field-label">Priority</label>' +
+        '    <div class="pill-row">' +
+        ['low', 'normal', 'high']
+          .map(
+            (p) =>
+              '<button type="button" class="choice-pill' +
+              (activeSheet.priority === p ? ' active-' + p : '') +
+              '" data-action="sheet-prio" data-prio="' + p + '">' + p + '</button>'
+          )
+          .join('') +
+        '    </div>' +
+        '  </div>' +
+        '  <div class="field-group">' +
+        '    <label class="field-label" for="ed-desc">Description</label>' +
+        '    <textarea id="ed-desc" class="textarea">' + esc(activeSheet.description) + '</textarea>' +
+        '  </div>' +
+        '  <div class="sheet-actions">' +
+        '    <button type="button" class="btn btn-danger" data-action="edit-delete">' +
+        (activeSheet.confirmDelete ? 'Confirm Delete?' : 'Delete') +
+        '    </button>' +
+        '    <button type="button" class="btn btn-success" data-action="edit-complete">Done</button>' +
+        '    <button type="submit" class="btn btn-primary">Save</button>' +
+        '  </div>' +
+        '</form>';
+      return;
+    }
+
+    if (activeSheet.kind === 'settings') {
+      const relayDisplay = (config && config.relayUrl) || window.location.origin;
+      panel.innerHTML =
+        '<div class="sheet-handle"></div>' +
+        '<div class="sheet-header">' +
+        '  <div class="sheet-title">Settings</div>' +
+        '  <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">×</button>' +
+        '</div>' +
+        '<div class="field-group">' +
+        '  <div class="field-label">Relay</div>' +
+        '  <div class="pairing-hint">' + esc(relayDisplay) + '\nOutbox queued: ' + outbox.length + '</div>' +
+        '</div>' +
+        '<div class="field-group">' +
+        '  <div class="field-label">Theme</div>' +
+        '  <div class="pill-row">' +
+        ['system', 'light', 'dark']
+          .map(
+            (mode) =>
+              '<button type="button" class="choice-pill' +
+              (themePref === mode ? ' active' : '') +
+              '" data-action="set-theme" data-theme-mode="' + mode + '">' + mode + '</button>'
+          )
+          .join('') +
+        '  </div>' +
+        '</div>' +
+        '<div class="sheet-actions">' +
+        '  <button type="button" class="btn btn-primary" data-action="sync-now">Sync Now</button>' +
+        '  <button type="button" class="btn" data-action="copy-pair-url">Copy Pair Link</button>' +
+        '</div>' +
+        '<div class="sheet-actions">' +
+        '  <button type="button" class="btn btn-danger btn-full" data-action="disconnect-relay">' +
+        (activeSheet.confirmDisconnect ? 'Tap again to disconnect' : 'Disconnect') +
+        '  </button>' +
+        '</div>';
+    }
+  }
+
+  function renderAll() {
+    renderHeader();
+    renderMain();
+    renderSheet();
+  }
+
+  /* Event Delegation */
+  document.addEventListener('click', (e) => {
+    const target = e.target.closest('[data-action]');
+    if (!target) {
+      if (e.target && e.target.id === 'sheet-backdrop') {
+        activeSheet = null;
+        renderSheet();
+      }
+      return;
+    }
+
+    const action = target.getAttribute('data-action');
+    if (action === 'toggle-theme') {
+      const next = resolveTheme(themePref) === 'dark' ? 'light' : 'dark';
+      applyTheme(next);
+      renderAll();
+    } else if (action === 'back-hub') {
+      activeProjectId = null;
+      renderAll();
+    } else if (action === 'refresh') {
+      void flushOutboxAndSync(false);
+    } else if (action === 'open-settings') {
+      activeSheet = { kind: 'settings', confirmDisconnect: false };
+      renderSheet();
+    } else if (action === 'clear-search') {
+      searchQuery = '';
+      renderMain();
+    } else if (action === 'open-project') {
+      activeProjectId = target.getAttribute('data-project-id');
+      lastQuickAddProjectId = activeProjectId;
+      renderAll();
+    } else if (action === 'select-cat') {
+      if (activeProjectId) {
+        activeCategoryByProject[activeProjectId] = target.getAttribute('data-cat-id');
+        renderMain();
+      }
+    } else if (action === 'complete-task') {
+      e.stopPropagation();
+      const pid = target.getAttribute('data-project-id');
+      const tid = target.getAttribute('data-task-id');
+      const proj = getMergedProjects().find((p) => p.projectId === pid);
+      const task = proj && proj.board && proj.board.tasks.find((t) => t.id === tid);
+      if (proj && task) {
+        completeTaskWithUndo(pid, task);
+      }
+    } else if (action === 'open-edit') {
+      const pid = target.getAttribute('data-project-id');
+      const tid = target.getAttribute('data-task-id');
+      const proj = getMergedProjects().find((p) => p.projectId === pid);
+      const task = proj && proj.board && proj.board.tasks.find((t) => t.id === tid);
+      if (proj && task) {
+        activeSheet = {
+          kind: 'edit',
+          projectId: pid,
+          taskId: tid,
+          originalTitle: task.title,
+          originalDescription: task.description || '',
+          originalCategoryId: task.categoryId,
+          originalPriority: task.priority || 'normal',
+          title: task.title,
+          description: task.description || '',
+          categoryId: task.categoryId,
+          priority: task.priority || 'normal',
+          confirmDelete: false,
+        };
+        renderSheet();
+      }
+    } else if (action === 'close-sheet') {
+      activeSheet = null;
+      renderSheet();
+    } else if (action === 'sheet-cat' && activeSheet) {
+      activeSheet.categoryId = target.getAttribute('data-cat-id');
+      activeSheet.skipFocus = true;
+      renderSheet();
+    } else if (action === 'sheet-prio' && activeSheet) {
+      activeSheet.priority = target.getAttribute('data-prio');
+      activeSheet.skipFocus = true;
+      renderSheet();
+    } else if (action === 'edit-complete' && activeSheet && activeSheet.kind === 'edit') {
+      const pid = activeSheet.projectId;
+      const tid = activeSheet.taskId;
+      const proj = getMergedProjects().find((p) => p.projectId === pid);
+      const task = proj && proj.board && proj.board.tasks.find((t) => t.id === tid);
+      activeSheet = null;
+      renderSheet();
+      if (task) completeTaskWithUndo(pid, task);
+    } else if (action === 'edit-delete' && activeSheet && activeSheet.kind === 'edit') {
+      if (!activeSheet.confirmDelete) {
+        activeSheet.confirmDelete = true;
+        renderSheet();
+        return;
+      }
+      const op = {
+        opId: generateOpId(),
+        projectId: activeSheet.projectId,
+        type: 'DELETE_TASK',
+        createdAt: new Date().toISOString(),
+        payload: { taskId: activeSheet.taskId },
+      };
+      activeSheet = null;
+      void enqueueOp(op);
+      showToast('Task deleted', null, null, 2500);
+    } else if (action === 'set-theme') {
+      applyTheme(target.getAttribute('data-theme-mode'));
+      renderAll();
+    } else if (action === 'sync-now') {
+      activeSheet = null;
+      void flushOutboxAndSync(false);
+    } else if (action === 'copy-pair-url') {
+      if (config) {
+        const base = config.relayUrl || window.location.origin;
+        const url = base + '/#pair=' + encodeURIComponent(config.token);
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(url).then(
+            () => showToast('Pairing link copied', null, null, 2500),
+            () => showToast('Copy failed', null, null, 2500)
+          );
+        }
+      }
+    } else if (action === 'disconnect-relay' && activeSheet && activeSheet.kind === 'settings') {
+      if (!activeSheet.confirmDisconnect) {
+        activeSheet.confirmDisconnect = true;
+        renderSheet();
+        return;
+      }
+      store.clearConfig();
+      store.saveOutbox([]);
+      store.saveCachedState({ projects: [], pendingOps: [], serverTime: '' });
+      config = null;
+      outbox = [];
+      cachedState = { projects: [], pendingOps: [], serverTime: '' };
+      activeProjectId = null;
+      activeSheet = null;
+      renderAll();
+    }
+  });
+
+  document.addEventListener('input', (e) => {
+    const el = e.target;
+    if (!el) return;
+    if (el.id === 'hub-search-input') {
+      searchQuery = el.value;
+      const cursor = el.selectionStart;
+      renderMain();
+      const restored = document.getElementById('hub-search-input');
+      if (restored) {
+        restored.focus();
+        if (typeof cursor === 'number') restored.setSelectionRange(cursor, cursor);
+      }
+    } else if (activeSheet && activeSheet.kind === 'quick-add') {
+      if (el.id === 'qa-title') activeSheet.title = el.value;
+      if (el.id === 'qa-desc') activeSheet.description = el.value;
+    } else if (activeSheet && activeSheet.kind === 'edit') {
+      if (el.id === 'ed-title') activeSheet.title = el.value;
+      if (el.id === 'ed-desc') activeSheet.description = el.value;
+    }
+  });
+
+  document.addEventListener('change', (e) => {
+    const el = e.target;
+    if (el && el.id === 'qa-project' && activeSheet && activeSheet.kind === 'quick-add') {
+      activeSheet.projectId = el.value;
+      activeSheet.categoryId = activeCategoryByProject[el.value] || '';
+      activeSheet.skipFocus = true;
+      renderSheet();
+    }
+  });
+
+  document.addEventListener('submit', async (e) => {
+    const form = e.target;
+    if (!form) return;
+
+    if (form.id === 'pairing-form') {
+      e.preventDefault();
+      const urlInput = document.getElementById('pair-url');
+      const tokInput = document.getElementById('pair-token');
+      const relayUrl = normalizeRelayUrlInput(urlInput ? urlInput.value : '');
+      const token = tokInput ? tokInput.value.trim() : '';
+      if (!token) {
+        pairingError = 'Token is required.';
+        renderMain();
+        return;
+      }
+      pairingError = '';
+      const client = new MobileRelayClient(relayUrl, token);
+      try {
+        const freshState = await client.fetchState();
+        config = store.saveConfig({ relayUrl, token });
+        cachedState = freshState;
+        store.saveCachedState(freshState);
+        isOnline = true;
+        renderAll();
+        showToast('Connected to relay', null, null, 2500);
+      } catch (err) {
+        pairingError = err && err.status === 401 ? 'Invalid token (401 Unauthorized).' : 'Could not reach relay: ' + (err && err.message ? err.message : 'Network error');
+        renderMain();
+      }
+    } else if (form.id === 'quick-add-form' && activeSheet && activeSheet.kind === 'quick-add') {
+      e.preventDefault();
+      const rawTitle = activeSheet.title || '';
+      const parsed = parseQuickPriority(rawTitle, activeSheet.priority);
+      if (!parsed.title) return;
+
+      const merged = getMergedProjects();
+      const proj = merged.find((p) => p.projectId === activeSheet.projectId) || merged[0];
+      if (!proj) return;
+
+      const catObj =
+        (proj.board && proj.board.categories || []).find((c) => c.id === activeSheet.categoryId) ||
+        (proj.board && proj.board.categories && proj.board.categories[0]);
+
+      const op = {
+        opId: generateOpId(),
+        projectId: proj.projectId,
+        type: 'ADD_TASK',
+        createdAt: new Date().toISOString(),
+        payload: {
+          tempId: generateTempTaskId(),
+          title: parsed.title,
+          categoryId: catObj ? catObj.id : undefined,
+          categoryName: catObj ? catObj.name : undefined,
+          priority: parsed.priority,
+          description: (activeSheet.description || '').trim(),
+        },
+      };
+
+      lastQuickAddProjectId = proj.projectId;
+      activeSheet = null;
+      void enqueueOp(op);
+      showToast('Added to ' + (proj.projectName || proj.projectId), null, null, 2500);
+    } else if (form.id === 'edit-task-form' && activeSheet && activeSheet.kind === 'edit') {
+      e.preventDefault();
+      const nextTitle = (activeSheet.title || '').trim();
+      if (!nextTitle) return;
+
+      const payload = { taskId: activeSheet.taskId };
+      let changed = false;
+      if (nextTitle !== activeSheet.originalTitle) {
+        payload.title = nextTitle;
+        changed = true;
+      }
+      if ((activeSheet.description || '') !== activeSheet.originalDescription) {
+        payload.description = activeSheet.description || '';
+        changed = true;
+      }
+      if (activeSheet.priority !== activeSheet.originalPriority) {
+        payload.priority = activeSheet.priority;
+        changed = true;
+      }
+      if (activeSheet.categoryId !== activeSheet.originalCategoryId) {
+        const proj = getMergedProjects().find((p) => p.projectId === activeSheet.projectId);
+        const catObj = (proj && proj.board && proj.board.categories || []).find(
+          (c) => c.id === activeSheet.categoryId
+        );
+        payload.categoryId = activeSheet.categoryId;
+        if (catObj) payload.categoryName = catObj.name;
+        changed = true;
+      }
+
+      const targetProjId = activeSheet.projectId;
+      activeSheet = null;
+      renderSheet();
+      if (!changed) return;
+
+      const op = {
+        opId: generateOpId(),
+        projectId: targetProjId,
+        type: 'UPDATE_TASK',
+        createdAt: new Date().toISOString(),
+        payload,
+      };
+      void enqueueOp(op);
+      showToast('Task updated', null, null, 2200);
+    }
+  });
+
+  const fabBtn = document.getElementById('fab-add');
+  if (fabBtn) {
+    fabBtn.addEventListener('click', () => {
+      const merged = getMergedProjects();
+      if (merged.length === 0) return;
+      const defaultPid =
+        activeProjectId ||
+        (merged.some((p) => p.projectId === lastQuickAddProjectId) ? lastQuickAddProjectId : null) ||
+        merged[0].projectId;
+      const proj = merged.find((p) => p.projectId === defaultPid) || merged[0];
+      const defaultCatId =
+        activeCategoryByProject[proj.projectId] ||
+        (proj.board && proj.board.categories && proj.board.categories[0] && proj.board.categories[0].id) ||
+        '';
+      activeSheet = {
+        kind: 'quick-add',
+        projectId: proj.projectId,
+        categoryId: defaultCatId,
+        title: '',
+        priority: 'normal',
+        description: '',
+      };
+      renderSheet();
+    });
+  }
+
+  /* Swipe-right to complete on task cards */
+  let swipeState = null;
+  document.addEventListener(
+    'touchstart',
+    (e) => {
+      if (!e.touches || e.touches.length !== 1) return;
+      const wrap = e.target.closest('.task-swipe-wrap');
+      if (!wrap) return;
+      const card = wrap.querySelector('.task-card');
+      if (!card) return;
+      swipeState = {
+        wrap,
+        card,
+        startX: e.touches[0].clientX,
+        startY: e.touches[0].clientY,
+        dx: 0,
+        axis: null,
+      };
+    },
+    { passive: true }
+  );
+
+  document.addEventListener(
+    'touchmove',
+    (e) => {
+      if (!swipeState || !e.touches || e.touches.length !== 1) return;
+      const dx = e.touches[0].clientX - swipeState.startX;
+      const dy = e.touches[0].clientY - swipeState.startY;
+      if (!swipeState.axis) {
+        if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+          swipeState.axis = 'y';
+          return;
+        }
+        if (dx > 12 && dx > Math.abs(dy) * 1.4) {
+          swipeState.axis = 'x';
+          swipeState.wrap.classList.add('swiping');
+          swipeState.card.style.transition = 'none';
+        }
+      }
+      if (swipeState.axis === 'x') {
+        const clamped = Math.max(0, Math.min(dx, 140));
+        swipeState.dx = clamped;
+        swipeState.card.style.transform = 'translateX(' + clamped + 'px)';
+      }
+    },
+    { passive: true }
+  );
+
+  document.addEventListener('touchend', () => {
+    if (!swipeState) return;
+    const { wrap, card, dx, axis } = swipeState;
+    swipeState = null;
+    card.style.transition = '';
+    if (axis === 'x' && dx >= 84) {
+      const pid = wrap.getAttribute('data-project-id');
+      const tid = wrap.getAttribute('data-task-id');
+      const proj = getMergedProjects().find((p) => p.projectId === pid);
+      const task = proj && proj.board && proj.board.tasks.find((t) => t.id === tid);
+      if (task) {
+        completeTaskWithUndo(pid, task);
+        return;
+      }
+    }
+    card.style.transform = '';
+    wrap.classList.remove('swiping');
+  });
+
+  document.addEventListener('touchcancel', () => {
+    if (!swipeState) return;
+    swipeState.card.style.transition = '';
+    swipeState.card.style.transform = '';
+    swipeState.wrap.classList.remove('swiping');
+    swipeState = null;
+  });
+
+  /* Connectivity & Lifecycle */
+  window.addEventListener('online', () => {
+    isOnline = true;
+    void flushOutboxAndSync(true);
+  });
+  window.addEventListener('offline', () => {
+    isOnline = false;
+    renderHeader();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && config) {
+      void flushOutboxAndSync(true);
+    }
+  });
+
+  if (typeof window.matchMedia === 'function') {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', () => {
+        if (themePref === 'system') applyTheme('system');
+      });
+    }
+  }
+
+  /* Boot */
+  async function boot() {
+    applyTheme(themePref);
+
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      try {
+        void navigator.serviceWorker.register('./sw.js');
+      } catch {
+        // ignore SW registration failure in unsupported contexts
+      }
+    }
+
+    const pairToken = extractPairTokenFromHash(window.location.hash);
+    if (pairToken) {
+      if (window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+      config = store.saveConfig({ relayUrl: '', token: pairToken });
+    }
+
+    renderAll();
+
+    if (config) {
+      await flushOutboxAndSync(true);
+    }
+  }
+
+  void boot();
+})();

@@ -18,6 +18,7 @@ import {
   writeServerInfo,
 } from './registry.js';
 import { BoardStorage } from './storage.js';
+import { getSyncStatus, readSyncConfig, syncAllProjects, syncProject } from './sync.js';
 import { Priority } from './types.js';
 
 declare const __CORK_UI_HTML__: string | undefined;
@@ -43,6 +44,9 @@ interface ProjectContext {
   sseClients: Set<http.ServerResponse>;
   watcher: fs.FSWatcher | null;
   watchTimer: NodeJS.Timeout | null;
+  syncTimer: NodeJS.Timeout | null;
+  syncInFlight: boolean;
+  suppressSyncUntil: number;
 }
 
 class BadRequestError extends Error {}
@@ -205,6 +209,7 @@ export async function startServer(
 
   const uiHtmlPath = path.join(__dirname, 'ui.html');
   const projectContexts = new Map<string, ProjectContext>();
+  let shuttingDown = false;
 
   const broadcast = (ctx: ProjectContext, event: string, payload: unknown) => {
     const msg = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -217,6 +222,26 @@ export async function startServer(
     }
   };
 
+  const runContextSync = async (ctx: ProjectContext) => {
+    if (shuttingDown || ctx.syncInFlight) return;
+    const cfg = readSyncConfig();
+    if (!cfg || !cfg.autoSync) return;
+
+    ctx.syncInFlight = true;
+    ctx.suppressSyncUntil = Date.now() + 2000;
+    try {
+      const result = await syncProject(ctx.projectPath, { config: cfg });
+      ctx.suppressSyncUntil = Date.now() + 2000;
+      if (result.appliedCount > 0) {
+        broadcast(ctx, 'sync', { file: ctx.storage.backlogFilename, ts: Date.now() });
+      }
+    } catch {
+      // Non-fatal in background watcher sync
+    } finally {
+      ctx.syncInFlight = false;
+    }
+  };
+
   const closeContext = (key: string) => {
     const ctx = projectContexts.get(key);
     if (!ctx) return;
@@ -224,6 +249,10 @@ export async function startServer(
     if (ctx.watchTimer) {
       clearTimeout(ctx.watchTimer);
       ctx.watchTimer = null;
+    }
+    if (ctx.syncTimer) {
+      clearTimeout(ctx.syncTimer);
+      ctx.syncTimer = null;
     }
     if (ctx.watcher) {
       try {
@@ -259,6 +288,9 @@ export async function startServer(
       sseClients: new Set<http.ServerResponse>(),
       watcher: null,
       watchTimer: null,
+      syncTimer: null,
+      syncInFlight: false,
+      suppressSyncUntil: 0,
     };
 
     try {
@@ -268,6 +300,15 @@ export async function startServer(
         ctx.watchTimer = setTimeout(() => {
           broadcast(ctx, 'sync', { file: filename, ts: Date.now() });
         }, 80);
+
+        const cfg = readSyncConfig();
+        if (cfg?.autoSync && !shuttingDown && Date.now() >= ctx.suppressSyncUntil) {
+          if (ctx.syncTimer) clearTimeout(ctx.syncTimer);
+          ctx.syncTimer = setTimeout(() => {
+            ctx.syncTimer = null;
+            void runContextSync(ctx);
+          }, 1500);
+        }
       });
       watcher.on('error', () => {
         // Guard against unhandled error if watched dir is deleted externally
@@ -430,6 +471,58 @@ export async function startServer(
         const ctx = getProjectCtxOrRespond();
         if (!ctx) return;
         return sendJson(res, 200, ctx.storage.readArchive());
+      }
+
+      // Sync status and manual trigger
+      if (method === 'GET' && pathname === '/api/sync/status') {
+        const status = await getSyncStatus();
+        return sendJson(res, 200, status);
+      }
+
+      if (method === 'POST' && pathname === '/api/sync') {
+        const cfg = readSyncConfig();
+        if (!cfg) {
+          return sendJson(res, 400, {
+            error: 'Sync is not configured. Run "cork sync setup --url <url> --token <token>" first.',
+          });
+        }
+        const body = await readBody(req);
+        const pushOnly = Boolean(body.pushOnly);
+        const pullOnly = Boolean(body.pullOnly);
+
+        if (body.all === true) {
+          for (const openCtx of projectContexts.values()) {
+            openCtx.suppressSyncUntil = Date.now() + 2000;
+          }
+          const result = await syncAllProjects({ pushOnly, pullOnly, config: cfg });
+          for (const item of result.synced) {
+            const matchCtx = projectContexts.get(projectKey(item.projectPath));
+            if (matchCtx) {
+              matchCtx.suppressSyncUntil = Date.now() + 2000;
+              if (item.appliedCount > 0) {
+                broadcast(matchCtx, 'sync', {
+                  file: matchCtx.storage.backlogFilename,
+                  ts: Date.now(),
+                });
+              }
+            }
+          }
+          return sendJson(res, 200, result);
+        }
+
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        ctx.suppressSyncUntil = Date.now() + 2000;
+        const result = await syncProject(ctx.projectPath, {
+          pushOnly,
+          pullOnly,
+          config: cfg,
+        });
+        ctx.suppressSyncUntil = Date.now() + 2000;
+        if (result.appliedCount > 0) {
+          broadcast(ctx, 'sync', { file: ctx.storage.backlogFilename, ts: Date.now() });
+        }
+        return sendJson(res, 200, result);
       }
 
       // Agent instructions inspection & injection
@@ -638,6 +731,7 @@ export async function startServer(
   });
 
   const close = (): Promise<void> => {
+    shuttingDown = true;
     if (closingPromise) return closingPromise;
     closingPromise = new Promise<void>((resolve, reject) => {
       if (onSignal) {
@@ -715,6 +809,54 @@ export async function startServer(
   console.log(`  Archive: ${defaultCtx.storage.dirName}/${defaultCtx.storage.archiveFilename}\n`);
 
   if (openOnStart) openBrowser(url);
+
+  const initialSyncCfg = readSyncConfig();
+  if (initialSyncCfg?.autoSync) {
+    void (async () => {
+      try {
+        for (const openCtx of projectContexts.values()) {
+          openCtx.suppressSyncUntil = Date.now() + 2000;
+        }
+        const allRes = await syncAllProjects({ config: initialSyncCfg });
+        let totalApplied = 0;
+        for (const item of allRes.synced) {
+          totalApplied += item.appliedCount;
+          const openCtx = projectContexts.get(projectKey(item.projectPath));
+          if (openCtx) {
+            openCtx.suppressSyncUntil = Date.now() + 2000;
+            if (item.appliedCount > 0) {
+              broadcast(openCtx, 'sync', {
+                file: openCtx.storage.backlogFilename,
+                ts: Date.now(),
+              });
+            }
+          }
+        }
+        if (
+          !shuttingDown &&
+          !allRes.synced.some((s) => isSameProjectPath(s.projectPath, defaultCtx.projectPath))
+        ) {
+          defaultCtx.suppressSyncUntil = Date.now() + 2000;
+          const defRes = await syncProject(defaultCtx.projectPath, { config: initialSyncCfg });
+          defaultCtx.suppressSyncUntil = Date.now() + 2000;
+          totalApplied += defRes.appliedCount;
+          if (defRes.appliedCount > 0) {
+            broadcast(defaultCtx, 'sync', {
+              file: defaultCtx.storage.backlogFilename,
+              ts: Date.now(),
+            });
+          }
+        }
+        if (totalApplied > 0) {
+          console.log(`  Sync:    applied ${totalApplied} mobile update(s) from relay`);
+        }
+      } catch (err) {
+        console.warn(
+          `  Sync:    startup sync skipped (${err instanceof Error ? err.message : String(err)})`
+        );
+      }
+    })();
+  }
 
   return {
     port: activePort,

@@ -1,0 +1,19 @@
+services:
+  cork-relay:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    container_name: cork-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4180:4180"
+    volumes:
+      - ./cork-relay-data:/data
+    environment:
+      CORK_RELAY_HOST: "0.0.0.0"
+      CORK_RELAY_PORT: "4180"
+      CORK_RELAY_DATA: "/data"
+      # Optional: set an explicit bearer token instead of auto-generating /data/relay-config.json
+      # CORK_RELAY_TOKEN: "change-me-to-a-long-random-secret"
+      # Optional: public HTTPS URL (e.g. from Tailscale Serve or reverse proxy) for pairing links
+      # CORK_RELAY_PUBLIC_URL: "https://cork.your-tailnet.ts.net"
