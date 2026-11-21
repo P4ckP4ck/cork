@@ -4,7 +4,7 @@ android {
     namespace = "dev.cork.mobile"
     compileSdk = rootProject.ext.compileSdkVersion
     def corkVersionCode = (System.getenv("CORK_VERSION_CODE") ?: "1").toInteger()
-    def corkVersionName = System.getenv("CORK_VERSION_NAME") ?: "1.1.0"
+    def corkVersionName = System.getenv("CORK_VERSION_NAME") ?: "1.1.1"
     def keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
     def keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
     def keyAliasEnv = System.getenv("ANDROID_KEY_ALIAS")

@@ -193,7 +193,7 @@ async function runSyncWizardCli(autoSync: boolean, noQr: boolean): Promise<void>
     const tsHint = env.tailscale.httpsUrl ? ` (detected: ${env.tailscale.httpsUrl})` : '';
 
     console.log('Choose a sync method:');
-    console.log('  [1] GitHub Gist (Recommended — Zero Server, works when PC is off)');
+    console.log('  [1] GitHub Gist (Recommended — Zero Server, AES-256-GCM E2E Encrypted)');
     console.log(`  [2] Tailscale + Built-in Relay (Private & Direct)${tsHint}`);
     console.log('  [3] Existing Relay / Cloudflare Workers / Docker');
 
@@ -209,17 +209,24 @@ async function runSyncWizardCli(autoSync: boolean, noQr: boolean): Promise<void>
         process.exit(1);
       }
       const gistId = (await rl.question('Existing Gist ID (optional, press Enter to auto-create): ')).trim();
+      let encryptionKey = '';
+      if (gistId) {
+        encryptionKey = (
+          await rl.question('Encryption key (only if joining an already-encrypted Gist from another PC): ')
+        ).trim();
+      }
       const pwaUrlInput = (
         await rl.question(`Mobile App URL (default ${DEFAULT_GITHUB_PWA_URL}): `)
       ).trim();
 
       const res = await setupGitHubSync(token, {
         gistId: gistId || undefined,
+        encryptionKey: encryptionKey || undefined,
         pwaUrl: pwaUrlInput || undefined,
         autoSync,
       });
       pairingUrl = res.pairingUrl;
-      console.log(`\nConnected to GitHub Gist (${res.gistUrl})`);
+      console.log(`\nConnected to GitHub Gist (${res.gistUrl}) [E2E encrypted: AES-256-GCM]`);
     } else {
       if (choiceRaw === '2') {
         if (env.tailscale.httpsUrl) {
@@ -703,8 +710,9 @@ async function main() {
             process.exit(1);
           }
           const gistId = getFlag(flags, 'gist', 'g');
+          const encryptionKey = getFlag(flags, 'key', 'k');
           const pwaUrl = getFlag(flags, 'pwa-url');
-          const res = await setupGitHubSync(token, { gistId, pwaUrl, autoSync });
+          const res = await setupGitHubSync(token, { gistId, encryptionKey, pwaUrl, autoSync });
           if (flags['json']) {
             console.log(
               JSON.stringify({
@@ -715,6 +723,7 @@ async function main() {
                 githubUser: res.config.githubUser,
                 pwaUrl: res.config.pwaUrl,
                 autoSync: res.config.autoSync,
+                encrypted: Boolean(res.config.encryptionKey),
                 reusedExisting: res.reusedExisting,
                 remoteProjects: res.state.projects.length,
                 pendingOps: res.state.pendingOps.length,
@@ -727,6 +736,9 @@ async function main() {
           if (res.config.githubUser) {
             console.log(`GitHub user:      @${res.config.githubUser}`);
           }
+          console.log(
+            `Encryption:       ${res.config.encryptionKey ? 'End-to-end encrypted (AES-256-GCM)' : 'Not encrypted'}`
+          );
           console.log(`Auto-sync:        ${res.config.autoSync ? 'enabled' : 'disabled'}`);
           console.log(`Remote projects:  ${res.state.projects.length}`);
           console.log(`Pending mobile ops: ${res.state.pendingOps.length}`);
@@ -782,6 +794,9 @@ async function main() {
         if (status.config.provider === 'github-gist') {
           console.log(`Provider:        GitHub Gist${status.config.githubUser ? ` (@${status.config.githubUser})` : ''}`);
           console.log(`Gist:            ${status.config.gistUrl || status.config.gistId}`);
+          console.log(
+            `Encryption:      ${status.config.encrypted ? 'End-to-end encrypted (AES-256-GCM)' : 'Not encrypted (legacy — re-run setup or enable in UI)'}`
+          );
           console.log(`Mobile PWA URL:  ${status.config.pwaUrl || DEFAULT_GITHUB_PWA_URL}`);
         } else {
           console.log(`Provider:        Self-Hosted Relay`);
@@ -852,8 +867,8 @@ async function main() {
   cork relay [--port <n>] [--host <addr>] [--data <dir>] [--token <secret>] [--public-url <url>]
                                      Start self-hosted Mobile PWA & sync relay server
   cork sync wizard                   Interactive guided mobile sync setup + QR code
-  cork sync setup --github --token <token> [--gist <id>] [--pwa-url <url>] [--no-auto-sync]
-                                     Configure zero-server sync via private GitHub Gist
+  cork sync setup --github --token <token> [--gist <id>] [--key <e2eKey>] [--pwa-url <url>] [--no-auto-sync]
+                                     Configure zero-server E2E encrypted sync via GitHub Gist
   cork sync setup --url <url> --token <token> [--no-auto-sync]
                                      Configure connection to a cork relay server
   cork sync qr [--json]              Show mobile pairing link & QR code

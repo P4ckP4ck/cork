@@ -27,6 +27,7 @@ import {
   buildPairingUrl,
   clearSyncConfig,
   detectSyncEnvironment,
+  enableGitHubEncryption,
   getSyncStatus,
   normalizeRelayUrl,
   parseSyncSetupInput,
@@ -237,6 +238,7 @@ export async function startServer(
     ...(cfg.gistId ? { gistId: cfg.gistId } : {}),
     ...(cfg.githubUser ? { githubUser: cfg.githubUser } : {}),
     ...(cfg.pwaUrl ? { pwaUrl: cfg.pwaUrl } : {}),
+    ...(cfg.provider === 'github-gist' ? { encrypted: Boolean(cfg.encryptionKey) } : {}),
   });
 
   const checkPwaReachable = async (targetUrl: string): Promise<boolean> => {
@@ -262,6 +264,9 @@ export async function startServer(
         `pair-gh=${encodeURIComponent(cfg.token)}`,
         `gist=${encodeURIComponent(cfg.gistId || '')}`,
       ];
+      if (cfg.encryptionKey) {
+        parts.push(`ek=${encodeURIComponent(cfg.encryptionKey)}`);
+      }
       if (cfg.apiBaseUrl) {
         parts.push(`api=${encodeURIComponent(cfg.apiBaseUrl)}`);
       }
@@ -274,6 +279,7 @@ export async function startServer(
 
     return {
       provider,
+      encrypted: provider === 'github-gist' ? Boolean(cfg.encryptionKey) : false,
       pairingUrl,
       previewUrl,
       qrSvg,
@@ -610,6 +616,10 @@ export async function startServer(
               (typeof body.gistId === 'string' ? body.gistId.trim() : '') ||
               rawParsed.gistId ||
               undefined;
+            const encryptionKey =
+              (typeof body.encryptionKey === 'string' ? body.encryptionKey.trim() : '') ||
+              rawParsed.encryptionKey ||
+              undefined;
             const pwaUrl =
               typeof body.pwaUrl === 'string' && body.pwaUrl.trim()
                 ? body.pwaUrl.trim()
@@ -621,6 +631,7 @@ export async function startServer(
 
             const resSetup = await setupGitHubSync(token, {
               gistId,
+              encryptionKey,
               pwaUrl,
               autoSync,
               apiBaseUrl,
@@ -731,6 +742,25 @@ export async function startServer(
       if (method === 'DELETE' && pathname === '/api/sync/config') {
         const removed = clearSyncConfig();
         return sendJson(res, 200, { ok: true, removed });
+      }
+
+      if (method === 'POST' && pathname === '/api/sync/encrypt') {
+        try {
+          const encRes = await enableGitHubEncryption();
+          const pairing = await buildPairingPayload(encRes.config);
+          return sendJson(res, 200, {
+            ok: true,
+            alreadyEncrypted: encRes.alreadyEncrypted,
+            config: redactSyncConfig(encRes.config),
+            ...pairing,
+          });
+        } catch (err) {
+          if (err instanceof RelayRequestError) {
+            return sendJson(res, err.status, { error: err.message });
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          return sendJson(res, 400, { error: msg });
+        }
       }
 
       if (method === 'POST' && pathname === '/api/sync/relay/start') {

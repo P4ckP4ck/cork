@@ -39,9 +39,16 @@ let readSyncConfig;
 let readSyncState;
 let setupGitHubSync;
 let setupSync;
+let writeSyncConfig;
 let syncAllProjects;
 let syncProject;
 let writeSyncState;
+let GIST_SNAPSHOTS_AAD;
+let GIST_OPS_AAD;
+let encryptJsonPayload;
+let decryptJsonPayload;
+let generateEncryptionKey;
+let isEncryptedEnvelope;
 let renderQrSvg;
 let renderQrTerminal;
 
@@ -90,6 +97,12 @@ function loadMobileSyncVm() {
     Error,
     RegExp,
     Promise,
+    Uint8Array,
+    TextEncoder,
+    TextDecoder,
+    atob: globalThis.atob,
+    btoa: globalThis.btoa,
+    crypto: globalThis.crypto,
     encodeURIComponent,
     decodeURIComponent,
     localStorage: {
@@ -113,6 +126,9 @@ function loadMobileSyncVm() {
       createMobileSyncStore,
       MobileRelayClient,
       MobileGitHubGistClient,
+      encryptMobileJsonPayload,
+      decryptMobileJsonPayload,
+      isEncryptedEnvelope,
     };`,
     context
   );
@@ -180,7 +196,20 @@ async function startMockGitHubApi() {
     }
 
     if (method === 'GET' && pathname === '/gists') {
-      return send(200, Array.from(gists.values()));
+      // GitHub's GET /gists list endpoint returns file metadata without `content`
+      const listSummaries = Array.from(gists.values()).map((g) => ({
+        id: g.id,
+        html_url: g.html_url,
+        description: g.description,
+        public: g.public,
+        files: Object.fromEntries(
+          Object.entries(g.files || {}).map(([fname, fobj]) => [
+            fname,
+            { filename: fobj.filename },
+          ])
+        ),
+      }));
+      return send(200, listSummaries);
     }
 
     if (method === 'POST' && pathname === '/gists') {
@@ -269,7 +298,8 @@ describe('cork mobile PWA & sync test suite', () => {
       "export { startServer } from './src/server.ts';",
       "export { startRelayServer } from './src/relay.ts';",
       "export { renderQrSvg, renderQrTerminal } from './src/qr.ts';",
-      "export { RelayClient, GitHubGistClient, applyOperationsLocally, buildConfigPairingUrl, clearSyncConfig, detectSyncEnvironment, parseSyncSetupInput, readSyncConfig, readSyncState, setupGitHubSync, setupSync, syncAllProjects, syncProject, writeSyncState } from './src/sync.ts';",
+      "export { encryptJsonPayload, decryptJsonPayload, generateEncryptionKey, isEncryptedEnvelope } from './src/crypto.ts';",
+      "export { RelayClient, GitHubGistClient, GIST_SNAPSHOTS_AAD, GIST_OPS_AAD, applyOperationsLocally, buildConfigPairingUrl, clearSyncConfig, detectSyncEnvironment, parseSyncSetupInput, readSyncConfig, readSyncState, setupGitHubSync, setupSync, writeSyncConfig, syncAllProjects, syncProject, writeSyncState } from './src/sync.ts';",
     ].join('\n');
 
     await esbuild.build({
@@ -310,9 +340,16 @@ describe('cork mobile PWA & sync test suite', () => {
     readSyncState = mod.readSyncState;
     setupGitHubSync = mod.setupGitHubSync;
     setupSync = mod.setupSync;
+    writeSyncConfig = mod.writeSyncConfig;
     syncAllProjects = mod.syncAllProjects;
     syncProject = mod.syncProject;
     writeSyncState = mod.writeSyncState;
+    GIST_SNAPSHOTS_AAD = mod.GIST_SNAPSHOTS_AAD;
+    GIST_OPS_AAD = mod.GIST_OPS_AAD;
+    encryptJsonPayload = mod.encryptJsonPayload;
+    decryptJsonPayload = mod.decryptJsonPayload;
+    generateEncryptionKey = mod.generateEncryptionKey;
+    isEncryptedEnvelope = mod.isEncryptedEnvelope;
     renderQrSvg = mod.renderQrSvg;
     renderQrTerminal = mod.renderQrTerminal;
   });
@@ -974,32 +1011,36 @@ describe('cork mobile PWA & sync test suite', () => {
         /missing the "gist" scope/i
       );
 
-      // Valid token creates one secret Gist
+      // Valid token creates one secret, E2E-encrypted Gist
       const firstSetup = await setupGitHubSync('ghp_valid_token', {
         apiBaseUrl: mockGh.url,
         pwaUrl: 'https://example.github.io/cork',
       });
       assert.equal(firstSetup.reusedExisting, false);
+      assert.equal(firstSetup.encrypted, true);
       assert.equal(firstSetup.config.provider, 'github-gist');
       assert.equal(firstSetup.config.githubUser, 'octocat');
       assert.ok(firstSetup.config.gistId);
+      assert.ok(firstSetup.config.encryptionKey);
       assert.equal(mockGh.gists.get(firstSetup.config.gistId).public, false);
 
-      // Hash pairing parser handles GitHub Gist URL & custom API
+      // Hash pairing parser handles GitHub Gist URL, E2E key, & custom API
       const mobile = loadMobileSyncVm();
       const parsedHash = mobile.extractPairingFromHash(new URL(firstSetup.pairingUrl).hash);
       assert.equal(parsedHash.provider, 'github-gist');
       assert.equal(parsedHash.token, 'ghp_valid_token');
       assert.equal(parsedHash.gistId, firstSetup.config.gistId);
+      assert.equal(parsedHash.encryptionKey, firstSetup.config.encryptionKey);
       assert.equal(parsedHash.apiBaseUrl, mockGh.url);
 
-      // Re-running setup reuses the existing secret Gist
+      // Re-running setup on the same PC reuses the existing secret Gist & preserves E2E key
       const secondSetup = await setupGitHubSync('ghp_valid_token', {
         apiBaseUrl: mockGh.url,
         pwaUrl: 'https://example.github.io/cork',
       });
       assert.equal(secondSetup.reusedExisting, true);
       assert.equal(secondSetup.config.gistId, firstSetup.config.gistId);
+      assert.equal(secondSetup.config.encryptionKey, firstSetup.config.encryptionKey);
       assert.equal(mockGh.gists.size, 1);
 
       // Push initial snapshot
@@ -1007,11 +1048,17 @@ describe('cork mobile PWA & sync test suite', () => {
       assert.equal(allRes.errors.length, 0);
       assert.equal(allRes.synced.some((s) => s.pushed), true);
 
-      // Mobile client reads snapshot & pushes ops (answer + retract test)
+      // Raw Gist files on GitHub must be E2E encrypted and contain zero plaintext task data
+      const rawSnapContent = mockGh.gists.get(firstSetup.config.gistId).files['cork-snapshots.json'].content;
+      assert.equal(rawSnapContent.includes('Should we use Gist?'), false);
+      assert.equal(isEncryptedEnvelope(JSON.parse(rawSnapContent)), true);
+
+      // Mobile client reads encrypted snapshot & pushes encrypted ops (answer + retract test)
       const mobileClient = new mobile.MobileGitHubGistClient(
         'ghp_valid_token',
         firstSetup.config.gistId,
-        mockGh.url
+        mockGh.url,
+        parsedHash.encryptionKey
       );
       const mobileState1 = await mobileClient.fetchState();
       assert.equal(mobileState1.projects.length, 1);
@@ -1034,6 +1081,10 @@ describe('cork mobile PWA & sync test suite', () => {
         },
       ]);
 
+      const rawOpsContent = mockGh.gists.get(firstSetup.config.gistId).files['cork-ops.json'].content;
+      assert.equal(rawOpsContent.includes('Yes, secret Gist!'), false);
+      assert.equal(isEncryptedEnvelope(JSON.parse(rawOpsContent)), true);
+
       await mobileClient.retractOp('op-gh-retract');
       await assert.rejects(() => mobileClient.retractOp('op-does-not-exist'), (err) => err.status === 404);
 
@@ -1044,7 +1095,12 @@ describe('cork mobile PWA & sync test suite', () => {
       assert.equal(stateBeforePull.pendingOps[0].opId, 'op-gh-1');
 
       // Pull & ack op-gh-1, while verifying ackOps preserves unrelated ops
-      const gistClient = new GitHubGistClient('ghp_valid_token', firstSetup.config.gistId, mockGh.url);
+      const gistClient = new GitHubGistClient(
+        'ghp_valid_token',
+        firstSetup.config.gistId,
+        mockGh.url,
+        firstSetup.config.encryptionKey
+      );
       await gistClient.pushOps([
         {
           opId: 'op-concurrent',
@@ -1156,14 +1212,31 @@ describe('cork mobile PWA & sync test suite', () => {
       assert.equal(ghSetupRes.status, 200);
       assert.equal(ghSetupRes.data.ok, true);
       assert.equal(ghSetupRes.data.provider, 'github-gist');
+      assert.equal(ghSetupRes.data.encrypted, true);
+      assert.equal(ghSetupRes.data.config.encrypted, true);
+      assert.equal(ghSetupRes.data.config.encryptionKey, undefined);
       assert.ok(ghSetupRes.data.qrSvg.includes('<svg '));
       assert.ok(ghSetupRes.data.pairingUrl.includes('#pair-gh='));
+      assert.ok(ghSetupRes.data.pairingUrl.includes('ek='));
+      assert.ok(ghSetupRes.data.previewUrl.includes('ek='));
+
+      // /api/sync/status exposes encrypted: true but never encryptionKey
+      const statusRes = await reqJson(`${srvHandle.url}/api/sync/status`);
+      assert.equal(statusRes.status, 200);
+      assert.equal(statusRes.data.config.encrypted, true);
+      assert.equal(statusRes.data.config.encryptionKey, undefined);
+
+      // POST /api/sync/encrypt is idempotent when already encrypted
+      const encryptRes = await reqJson(`${srvHandle.url}/api/sync/encrypt`, { method: 'POST' });
+      assert.equal(encryptRes.status, 200);
+      assert.equal(encryptRes.data.alreadyEncrypted, true);
 
       // GET /api/sync/pairing
       const pairingRes = await reqJson(`${srvHandle.url}/api/sync/pairing`);
       assert.equal(pairingRes.status, 200);
       assert.equal(pairingRes.data.configured, true);
       assert.equal(pairingRes.data.provider, 'github-gist');
+      assert.equal(pairingRes.data.encrypted, true);
 
       // PATCH /api/sync/config
       const patchRes = await reqJson(`${srvHandle.url}/api/sync/config`, {
@@ -1209,7 +1282,9 @@ describe('cork mobile PWA & sync test suite', () => {
       const setupJson = JSON.parse(setupOut);
       assert.equal(setupJson.ok, true);
       assert.equal(setupJson.provider, 'github-gist');
+      assert.equal(setupJson.encrypted, true);
       assert.ok(setupJson.pairingUrl.includes('#pair-gh=ghp_valid_token'));
+      assert.ok(setupJson.pairingUrl.includes('ek='));
 
       const { stdout: qrOut } = await execFileAsync(
         process.execPath,
@@ -1231,11 +1306,12 @@ describe('cork mobile PWA & sync test suite', () => {
     const mobile = loadMobileSyncVm();
 
     const ghFull = mobile.parseScannedPairingUrl(
-      'https://p4ckp4ck.github.io/cork/#pair-gh=ghp_abc&gist=g123'
+      'https://p4ckp4ck.github.io/cork/#pair-gh=ghp_abc&gist=g123&ek=my_e2e_key_43chars'
     );
     assert.equal(ghFull.provider, 'github-gist');
     assert.equal(ghFull.token, 'ghp_abc');
     assert.equal(ghFull.gistId, 'g123');
+    assert.equal(ghFull.encryptionKey, 'my_e2e_key_43chars');
 
     const relayFull = mobile.parseScannedPairingUrl('https://my-pc.tailnet.ts.net/#pair=secret123');
     assert.equal(relayFull.provider, 'relay');
@@ -1247,10 +1323,11 @@ describe('cork mobile PWA & sync test suite', () => {
     assert.equal(relaySubpath.relayUrl, 'https://example.com/cork');
     assert.equal(relaySubpath.token, 'secret456');
 
-    const deepGh = mobile.parseScannedPairingUrl('cork://pair#pair-gh=ghp_deep&gist=g999');
+    const deepGh = mobile.parseScannedPairingUrl('cork://pair#pair-gh=ghp_deep&gist=g999&ek=k999');
     assert.equal(deepGh.provider, 'github-gist');
     assert.equal(deepGh.token, 'ghp_deep');
     assert.equal(deepGh.gistId, 'g999');
+    assert.equal(deepGh.encryptionKey, 'k999');
 
     const deepRelayQuery = mobile.parseScannedPairingUrl(
       'cork://pair?url=https%3A%2F%2Frelay.example.com&token=tok9'
@@ -1282,4 +1359,202 @@ describe('cork mobile PWA & sync test suite', () => {
       assert.ok(html.includes('parseScannedPairingUrl'));
     }
   });
+
+  it('E2E encryption: Node <-> Mobile Web Crypto interop (including >100 KB payload) and tamper/wrong-key rejection', async () => {
+    const mobile = loadMobileSyncVm();
+    const key = generateEncryptionKey();
+    const wrongKey = generateEncryptionKey();
+    assert.equal(key.length, 43);
+
+    // Build a >100 KB payload to exercise chunked base64url encoding in mobile sync.js
+    const bigTasks = Array.from({ length: 400 }, (_, i) => ({
+      id: `t-${100 + i}`,
+      title: `Task ${i}: ${'x'.repeat(260)}`,
+    }));
+    const payload = { version: 1, tasks: bigTasks };
+
+    // Node encrypt -> Mobile Web Crypto decrypt
+    const nodeCipherRaw = encryptJsonPayload(payload, key, GIST_SNAPSHOTS_AAD);
+    const nodeEnvelope = JSON.parse(nodeCipherRaw);
+    assert.equal(isEncryptedEnvelope(nodeEnvelope), true);
+    const mobileDecoded = await mobile.decryptMobileJsonPayload(nodeEnvelope, key, GIST_SNAPSHOTS_AAD);
+    assert.equal(mobileDecoded.tasks.length, 400);
+    assert.equal(mobileDecoded.tasks[399].id, 't-499');
+
+    // Mobile Web Crypto encrypt -> Node decrypt
+    const mobileCipherRaw = await mobile.encryptMobileJsonPayload(payload, key, GIST_OPS_AAD);
+    const mobileEnvelope = JSON.parse(mobileCipherRaw);
+    assert.equal(isEncryptedEnvelope(mobileEnvelope), true);
+    const nodeDecoded = decryptJsonPayload(mobileEnvelope, key, GIST_OPS_AAD);
+    assert.equal(nodeDecoded.tasks.length, 400);
+
+    // Wrong key, wrong AAD, and tampered ciphertext must all reject
+    await assert.rejects(() =>
+      mobile.decryptMobileJsonPayload(nodeEnvelope, wrongKey, GIST_SNAPSHOTS_AAD)
+    );
+    await assert.rejects(() =>
+      mobile.decryptMobileJsonPayload(nodeEnvelope, key, GIST_OPS_AAD)
+    );
+    assert.throws(() => decryptJsonPayload(mobileEnvelope, wrongKey, GIST_OPS_AAD));
+    assert.throws(() => decryptJsonPayload(mobileEnvelope, key, GIST_SNAPSHOTS_AAD));
+
+    const tampered = {
+      ...nodeEnvelope,
+      ct: (nodeEnvelope.ct[0] === 'A' ? 'B' : 'A') + nodeEnvelope.ct.slice(1),
+    };
+    assert.throws(() => decryptJsonPayload(tampered, key, GIST_SNAPSHOTS_AAD));
+  });
+
+  it('E2E encryption: 2nd-PC key enforcement, legacy plaintext Gist auto-upgrade, and POST /api/sync/encrypt', async () => {
+    const mockGh = await startMockGitHubApi();
+    const mobile = loadMobileSyncVm();
+    const projDir = createTempDir('e2e-upgrade-');
+    const storage = new BoardStorage(projDir);
+    storage.ensureInitialized();
+    const secretTask = storage.addTask({ title: 'Confidential board item', priority: 'high' });
+
+    let srvHandle = null;
+    try {
+      // 1. Setup PC #1 -> creates encrypted Gist
+      const setup1 = await setupGitHubSync('ghp_valid_token', {
+        apiBaseUrl: mockGh.url,
+        pwaUrl: 'https://example.github.io/cork',
+      });
+      const key1 = setup1.config.encryptionKey;
+      const gistId = setup1.config.gistId;
+      await syncProject(projDir, { config: setup1.config });
+
+      // Wrong key or missing key on client must throw and NOT overwrite remote encrypted Gist
+      const noKeyClient = new GitHubGistClient('ghp_valid_token', gistId, mockGh.url);
+      await assert.rejects(() => noKeyClient.fetchState(), /end-to-end encrypted/i);
+      const wrongKeyClient = new GitHubGistClient(
+        'ghp_valid_token',
+        gistId,
+        mockGh.url,
+        generateEncryptionKey()
+      );
+      await assert.rejects(() => wrongKeyClient.fetchState(), /decrypt/i);
+
+      const mobileWrong = new mobile.MobileGitHubGistClient(
+        'ghp_valid_token',
+        gistId,
+        mockGh.url,
+        generateEncryptionKey()
+      );
+      await assert.rejects(() => mobileWrong.fetchState(), /decrypt/i);
+
+      // 2. Simulate PC #2 joining without key vs with pairing key
+      clearSyncConfig();
+      await assert.rejects(
+        () => setupGitHubSync('ghp_valid_token', { apiBaseUrl: mockGh.url }),
+        /end-to-end encrypted/i
+      );
+
+      const parsedPair = parseSyncSetupInput(setup1.pairingUrl);
+      const setup2 = await setupGitHubSync('ghp_valid_token', {
+        gistId: parsedPair.gistId,
+        encryptionKey: parsedPair.encryptionKey,
+        apiBaseUrl: mockGh.url,
+      });
+      assert.equal(setup2.reusedExisting, true);
+      assert.equal(setup2.config.encryptionKey, key1);
+      assert.equal(setup2.state.projects.length, 1);
+
+      // 3. Simulate legacy plaintext Gist + legacy config -> POST /api/sync/encrypt upgrades in place
+      clearSyncConfig();
+      mockGh.gists.clear();
+      const { projectId } = ensureProjectId(projDir);
+      const legacySnapshotDoc = {
+        version: 1,
+        projects: {
+          [projectId]: {
+            projectId,
+            projectName: 'legacy',
+            syncedAt: '2026-11-21T10:00:00.000Z',
+            board: storage.readBoard(),
+          },
+        },
+      };
+      const legacyOpsDoc = {
+        version: 1,
+        pendingOps: [
+          {
+            opId: 'op-legacy-1',
+            projectId,
+            type: 'UPDATE_TASK',
+            createdAt: '2026-11-21T10:05:00.000Z',
+            payload: { taskId: secretTask.id, description: 'Queued before E2E upgrade' },
+          },
+        ],
+      };
+      const createLegacyRes = await reqJson(`${mockGh.url}/gists`, {
+        method: 'POST',
+        token: 'ghp_valid_token',
+        body: {
+          description: 'cork-mobile-sync',
+          public: false,
+          files: {
+            'cork-snapshots.json': { content: JSON.stringify(legacySnapshotDoc, null, 2) },
+            'cork-ops.json': { content: JSON.stringify(legacyOpsDoc, null, 2) },
+          },
+        },
+      });
+      const legacyGistId = createLegacyRes.data.id;
+
+      writeSyncConfig({
+        version: 1,
+        provider: 'github-gist',
+        relayUrl: createLegacyRes.data.html_url,
+        token: 'ghp_valid_token',
+        autoSync: false,
+        gistId: legacyGistId,
+        apiBaseUrl: mockGh.url,
+        pwaUrl: 'https://example.github.io/cork',
+      });
+
+      srvHandle = await startServer(storage, {
+        port: 0,
+        shouldOpen: false,
+        registerAsSharedServer: false,
+      });
+
+      const statusBefore = await reqJson(`${srvHandle.url}/api/sync/status`);
+      assert.equal(statusBefore.status, 200);
+      assert.equal(statusBefore.data.config.encrypted, false);
+
+      const upgradeRes = await reqJson(`${srvHandle.url}/api/sync/encrypt`, { method: 'POST' });
+      assert.equal(upgradeRes.status, 200);
+      assert.equal(upgradeRes.data.ok, true);
+      assert.equal(upgradeRes.data.alreadyEncrypted, false);
+      assert.equal(upgradeRes.data.encrypted, true);
+      assert.equal(upgradeRes.data.config.encrypted, true);
+      assert.equal(upgradeRes.data.config.encryptionKey, undefined);
+      assert.ok(upgradeRes.data.pairingUrl.includes('ek='));
+
+      // Both remote files must now be E2E encrypted and still hold the legacy project + op
+      const upgradedGist = mockGh.gists.get(legacyGistId);
+      const rawUpSnaps = upgradedGist.files['cork-snapshots.json'].content;
+      const rawUpOps = upgradedGist.files['cork-ops.json'].content;
+      assert.equal(rawUpSnaps.includes('Confidential board item'), false);
+      assert.equal(rawUpOps.includes('Queued before E2E upgrade'), false);
+      assert.equal(isEncryptedEnvelope(JSON.parse(rawUpSnaps)), true);
+      assert.equal(isEncryptedEnvelope(JSON.parse(rawUpOps)), true);
+
+      const savedCfg = readSyncConfig();
+      const verifiedClient = createSyncClientFromConfigForTest(savedCfg);
+      const verifiedState = await verifiedClient.fetchState();
+      assert.equal(verifiedState.projects.length, 1);
+      assert.equal(verifiedState.pendingOps.length, 1);
+      assert.equal(verifiedState.pendingOps[0].opId, 'op-legacy-1');
+    } finally {
+      if (srvHandle) await srvHandle.close();
+      clearSyncConfig();
+      unregisterProject(projDir);
+      await mockGh.close();
+    }
+  });
 });
+
+function createSyncClientFromConfigForTest(cfg) {
+  return new GitHubGistClient(cfg.token, cfg.gistId, cfg.apiBaseUrl, cfg.encryptionKey);
+}

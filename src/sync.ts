@@ -4,6 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  decryptJsonPayload,
+  encryptJsonPayload,
+  generateEncryptionKey,
+  isEncryptedEnvelope,
+  normalizeEncryptionKey,
+} from './crypto.js';
+import {
   ensureProjectId,
   getCorkHomeDir,
   listProjectsWithStats,
@@ -41,6 +48,8 @@ export const DEFAULT_GITHUB_API_URL = 'https://api.github.com';
 const GIST_DESCRIPTION = 'cork-mobile-sync';
 const GIST_SNAPSHOTS_FILE = 'cork-snapshots.json';
 const GIST_OPS_FILE = 'cork-ops.json';
+export const GIST_SNAPSHOTS_AAD = 'cork-e2e-v1:cork-snapshots.json';
+export const GIST_OPS_AAD = 'cork-e2e-v1:cork-ops.json';
 
 function getSyncConfigPath(): string {
   return path.join(getCorkHomeDir(), 'sync.json');
@@ -77,13 +86,17 @@ export function buildGitHubPairingUrl(
   pwaUrl: string,
   token: string,
   gistId: string,
-  apiBaseUrl?: string
+  apiBaseUrl?: string,
+  encryptionKey?: string
 ): string {
   const normalizedPwa = normalizeRelayUrl(pwaUrl || DEFAULT_GITHUB_PWA_URL);
   const parts = [
     `pair-gh=${encodeURIComponent(token.trim())}`,
     `gist=${encodeURIComponent(gistId.trim())}`,
   ];
+  if (encryptionKey && encryptionKey.trim()) {
+    parts.push(`ek=${encodeURIComponent(encryptionKey.trim())}`);
+  }
   if (apiBaseUrl && apiBaseUrl.trim()) {
     parts.push(`api=${encodeURIComponent(normalizeRelayUrl(apiBaseUrl))}`);
   }
@@ -99,7 +112,8 @@ export function buildConfigPairingUrl(config: SyncConfig): string {
       config.pwaUrl || DEFAULT_GITHUB_PWA_URL,
       config.token,
       config.gistId,
-      config.apiBaseUrl
+      config.apiBaseUrl,
+      config.encryptionKey
     );
   }
   return buildPairingUrl(config.relayUrl, config.token);
@@ -111,6 +125,7 @@ export function parseSyncSetupInput(raw: string): {
   token?: string;
   gistId?: string;
   apiBaseUrl?: string;
+  encryptionKey?: string;
 } {
   const text = String(raw || '').trim();
   if (!text) return {};
@@ -123,11 +138,13 @@ export function parseSyncSetupInput(raw: string): {
     const token = params.get('pair-gh')?.trim() || undefined;
     const gistId = params.get('gist')?.trim() || undefined;
     const apiBaseUrl = params.get('api')?.trim() || undefined;
+    const encryptionKey = (params.get('ek') || params.get('key'))?.trim() || undefined;
     return {
       provider: 'github-gist',
       token,
       gistId,
       apiBaseUrl,
+      encryptionKey,
       ...(baseUrl ? { relayUrl: baseUrl } : {}),
     };
   }
@@ -146,19 +163,22 @@ export function parseSyncSetupInput(raw: string): {
   }
 
   // Check if it looks like a CLI command: cork sync setup ...
-  if (/\bsync\s+setup\b/i.test(text) || /--(url|token|github|gist)\b/i.test(text)) {
+  if (/\bsync\s+setup\b/i.test(text) || /--(url|token|github|gist|key)\b/i.test(text)) {
     const urlMatch = text.match(/(?:--url|-u)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i);
     const tokenMatch = text.match(/(?:--token|-t)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i);
     const gistMatch = text.match(/(?:--gist|-g)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i);
+    const keyMatch = text.match(/(?:--key|-k)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i);
     const isGithub = /(?:^|\s)--github(?:\s|$)/i.test(text);
     const relayUrl = (urlMatch?.[1] || urlMatch?.[2] || urlMatch?.[3])?.trim();
     const token = (tokenMatch?.[1] || tokenMatch?.[2] || tokenMatch?.[3])?.trim();
     const gistId = (gistMatch?.[1] || gistMatch?.[2] || gistMatch?.[3])?.trim();
+    const encryptionKey = (keyMatch?.[1] || keyMatch?.[2] || keyMatch?.[3])?.trim();
     return {
       provider: isGithub || gistId ? 'github-gist' : relayUrl ? 'relay' : undefined,
       relayUrl,
       token,
       gistId,
+      encryptionKey,
     };
   }
 
@@ -202,6 +222,14 @@ export function readSyncConfig(): SyncConfig | null {
         typeof raw.githubUser === 'string' && raw.githubUser.trim()
           ? raw.githubUser.trim()
           : undefined;
+      let encryptionKey: string | undefined;
+      if (typeof raw.encryptionKey === 'string' && raw.encryptionKey.trim()) {
+        try {
+          encryptionKey = normalizeEncryptionKey(raw.encryptionKey);
+        } catch {
+          return null;
+        }
+      }
       return {
         version: 1,
         provider: 'github-gist',
@@ -212,6 +240,7 @@ export function readSyncConfig(): SyncConfig | null {
         ...(githubUser ? { githubUser } : {}),
         pwaUrl,
         ...(apiBaseUrl ? { apiBaseUrl } : {}),
+        ...(encryptionKey ? { encryptionKey } : {}),
       };
     }
 
@@ -260,6 +289,10 @@ export function writeSyncConfig(config: SyncConfig): SyncConfig {
       typeof config.githubUser === 'string' && config.githubUser.trim()
         ? config.githubUser.trim()
         : undefined;
+    const encryptionKey =
+      typeof config.encryptionKey === 'string' && config.encryptionKey.trim()
+        ? normalizeEncryptionKey(config.encryptionKey)
+        : undefined;
 
     clean = {
       version: 1,
@@ -271,6 +304,7 @@ export function writeSyncConfig(config: SyncConfig): SyncConfig {
       ...(githubUser ? { githubUser } : {}),
       pwaUrl,
       ...(apiBaseUrl ? { apiBaseUrl } : {}),
+      ...(encryptionKey ? { encryptionKey } : {}),
     };
   } else {
     clean = {
@@ -473,43 +507,54 @@ interface GistOpsDoc {
   pendingOps: SyncOperation[];
 }
 
-function parseSnapshotsDoc(raw: string | null): GistSnapshotsDoc {
-  if (!raw) return { version: 1, projects: {} };
-  try {
-    const parsed = JSON.parse(raw) as Partial<GistSnapshotsDoc>;
-    const projects: Record<string, RelayProjectSnapshot> = {};
-    if (parsed.projects && typeof parsed.projects === 'object' && !Array.isArray(parsed.projects)) {
-      for (const [id, snap] of Object.entries(parsed.projects)) {
-        if (snap && typeof snap === 'object' && snap.board) {
-          projects[id] = snap;
-        }
+function normalizeSnapshotsParsed(parsed: unknown): GistSnapshotsDoc {
+  const doc = (parsed && typeof parsed === 'object' ? parsed : {}) as Partial<GistSnapshotsDoc>;
+  const projects: Record<string, RelayProjectSnapshot> = {};
+  if (doc.projects && typeof doc.projects === 'object' && !Array.isArray(doc.projects)) {
+    for (const [id, snap] of Object.entries(doc.projects)) {
+      if (snap && typeof snap === 'object' && snap.board) {
+        projects[id] = snap;
       }
     }
-    return { version: 1, projects };
-  } catch {
-    return { version: 1, projects: {} };
   }
+  return { version: 1, projects };
 }
 
-function parseOpsDoc(raw: string | null): GistOpsDoc {
-  if (!raw) return { version: 1, pendingOps: [] };
-  try {
-    const parsed = JSON.parse(raw) as Partial<GistOpsDoc>;
-    const pendingOps = Array.isArray(parsed.pendingOps)
-      ? parsed.pendingOps.filter((op) => Boolean(op && typeof op.opId === 'string'))
-      : [];
-    return { version: 1, pendingOps };
-  } catch {
-    return { version: 1, pendingOps: [] };
+function normalizeOpsParsed(parsed: unknown): GistOpsDoc {
+  const doc = (parsed && typeof parsed === 'object' ? parsed : {}) as Partial<GistOpsDoc>;
+  const pendingOps = Array.isArray(doc.pendingOps)
+    ? doc.pendingOps.filter((op) => Boolean(op && typeof op.opId === 'string'))
+    : [];
+  return { version: 1, pendingOps };
+}
+
+function inspectGistFileRaw(raw: string | null): {
+  kind: 'missing' | 'encrypted' | 'plaintext';
+  parsed: unknown;
+} {
+  if (!raw || !raw.trim()) {
+    return { kind: 'missing', parsed: null };
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { kind: 'missing', parsed: null };
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'corkEncrypted' in parsed) {
+    return { kind: 'encrypted', parsed };
+  }
+  return { kind: 'plaintext', parsed };
 }
 
 export class GitHubGistClient implements SyncBackendClient {
   public readonly gistId: string;
   public readonly apiBaseUrl: string;
+  public readonly encrypted: boolean;
   private readonly token: string;
+  private readonly encryptionKey?: string;
 
-  constructor(token: string, gistId: string, apiBaseUrl?: string) {
+  constructor(token: string, gistId: string, apiBaseUrl?: string, encryptionKey?: string) {
     this.token = token.trim();
     this.gistId = gistId.trim();
     if (!this.token) {
@@ -521,6 +566,45 @@ export class GitHubGistClient implements SyncBackendClient {
     this.apiBaseUrl = normalizeRelayUrl(
       apiBaseUrl || process.env.CORK_GITHUB_API_URL || DEFAULT_GITHUB_API_URL
     );
+    this.encryptionKey =
+      typeof encryptionKey === 'string' && encryptionKey.trim()
+        ? normalizeEncryptionKey(encryptionKey)
+        : undefined;
+    this.encrypted = Boolean(this.encryptionKey);
+  }
+
+  private decodeDoc(raw: string | null, aad: string): unknown {
+    const inspected = inspectGistFileRaw(raw);
+    if (inspected.kind === 'missing') {
+      return null;
+    }
+    if (inspected.kind === 'encrypted') {
+      if (!isEncryptedEnvelope(inspected.parsed)) {
+        throw new RelayRequestError('Unsupported encrypted GitHub Gist format.', 400);
+      }
+      if (!this.encryptionKey) {
+        throw new RelayRequestError(
+          'This GitHub Gist is end-to-end encrypted. Provide the encryption key (--key) or paste the full pairing link.',
+          400
+        );
+      }
+      try {
+        return decryptJsonPayload(inspected.parsed, this.encryptionKey, aad);
+      } catch {
+        throw new RelayRequestError(
+          'Failed to decrypt GitHub Gist data (encryption key mismatch or corrupted payload).',
+          400
+        );
+      }
+    }
+    return inspected.parsed;
+  }
+
+  private encodeDoc(doc: unknown, aad: string): string {
+    if (this.encryptionKey) {
+      return encryptJsonPayload(doc, this.encryptionKey, aad);
+    }
+    return JSON.stringify(doc, null, 2);
   }
 
   private headers(hasBody = false): Record<string, string> {
@@ -604,8 +688,8 @@ export class GitHubGistClient implements SyncBackendClient {
       this.readFileContent(files[GIST_SNAPSHOTS_FILE]),
       this.readFileContent(files[GIST_OPS_FILE]),
     ]);
-    const snapsDoc = parseSnapshotsDoc(snapsRaw);
-    const opsDoc = parseOpsDoc(opsRaw);
+    const snapsDoc = normalizeSnapshotsParsed(this.decodeDoc(snapsRaw, GIST_SNAPSHOTS_AAD));
+    const opsDoc = normalizeOpsParsed(this.decodeDoc(opsRaw, GIST_OPS_AAD));
     return {
       projects: Object.values(snapsDoc.projects),
       pendingOps: opsDoc.pendingOps,
@@ -621,12 +705,12 @@ export class GitHubGistClient implements SyncBackendClient {
     if (snapshots.length === 0) return;
     const gist = await this.getGist();
     const snapsRaw = await this.readFileContent(gist.files?.[GIST_SNAPSHOTS_FILE]);
-    const snapsDoc = parseSnapshotsDoc(snapsRaw);
+    const snapsDoc = normalizeSnapshotsParsed(this.decodeDoc(snapsRaw, GIST_SNAPSHOTS_AAD));
     for (const snap of snapshots) {
       snapsDoc.projects[snap.projectId] = snap;
     }
     await this.patchFiles({
-      [GIST_SNAPSHOTS_FILE]: { content: JSON.stringify(snapsDoc, null, 2) },
+      [GIST_SNAPSHOTS_FILE]: { content: this.encodeDoc(snapsDoc, GIST_SNAPSHOTS_AAD) },
     });
   }
 
@@ -637,17 +721,17 @@ export class GitHubGistClient implements SyncBackendClient {
       this.readFileContent(files[GIST_SNAPSHOTS_FILE]),
       this.readFileContent(files[GIST_OPS_FILE]),
     ]);
-    const snapsDoc = parseSnapshotsDoc(snapsRaw);
-    const opsDoc = parseOpsDoc(opsRaw);
+    const snapsDoc = normalizeSnapshotsParsed(this.decodeDoc(snapsRaw, GIST_SNAPSHOTS_AAD));
+    const opsDoc = normalizeOpsParsed(this.decodeDoc(opsRaw, GIST_OPS_AAD));
     const patch: Record<string, { content: string }> = {};
     if (snapsDoc.projects[projectId]) {
       delete snapsDoc.projects[projectId];
-      patch[GIST_SNAPSHOTS_FILE] = { content: JSON.stringify(snapsDoc, null, 2) };
+      patch[GIST_SNAPSHOTS_FILE] = { content: this.encodeDoc(snapsDoc, GIST_SNAPSHOTS_AAD) };
     }
     const nextOps = opsDoc.pendingOps.filter((op) => op.projectId !== projectId);
     if (nextOps.length !== opsDoc.pendingOps.length) {
       opsDoc.pendingOps = nextOps;
-      patch[GIST_OPS_FILE] = { content: JSON.stringify(opsDoc, null, 2) };
+      patch[GIST_OPS_FILE] = { content: this.encodeDoc(opsDoc, GIST_OPS_AAD) };
     }
     if (Object.keys(patch).length > 0) {
       await this.patchFiles(patch);
@@ -658,7 +742,7 @@ export class GitHubGistClient implements SyncBackendClient {
     if (ops.length === 0) return;
     const gist = await this.getGist();
     const opsRaw = await this.readFileContent(gist.files?.[GIST_OPS_FILE]);
-    const opsDoc = parseOpsDoc(opsRaw);
+    const opsDoc = normalizeOpsParsed(this.decodeDoc(opsRaw, GIST_OPS_AAD));
     const seen = new Set(opsDoc.pendingOps.map((o) => o.opId));
     let added = 0;
     for (const op of ops) {
@@ -669,7 +753,7 @@ export class GitHubGistClient implements SyncBackendClient {
     }
     if (added > 0) {
       await this.patchFiles({
-        [GIST_OPS_FILE]: { content: JSON.stringify(opsDoc, null, 2) },
+        [GIST_OPS_FILE]: { content: this.encodeDoc(opsDoc, GIST_OPS_AAD) },
       });
     }
   }
@@ -679,26 +763,26 @@ export class GitHubGistClient implements SyncBackendClient {
     const ackSet = new Set(opIds);
     const gist = await this.getGist();
     const opsRaw = await this.readFileContent(gist.files?.[GIST_OPS_FILE]);
-    const opsDoc = parseOpsDoc(opsRaw);
+    const opsDoc = normalizeOpsParsed(this.decodeDoc(opsRaw, GIST_OPS_AAD));
     const nextOps = opsDoc.pendingOps.filter((o) => !ackSet.has(o.opId));
     if (nextOps.length === opsDoc.pendingOps.length) return;
     opsDoc.pendingOps = nextOps;
     await this.patchFiles({
-      [GIST_OPS_FILE]: { content: JSON.stringify(opsDoc, null, 2) },
+      [GIST_OPS_FILE]: { content: this.encodeDoc(opsDoc, GIST_OPS_AAD) },
     });
   }
 
   public async retractOp(opId: string): Promise<boolean> {
     const gist = await this.getGist();
     const opsRaw = await this.readFileContent(gist.files?.[GIST_OPS_FILE]);
-    const opsDoc = parseOpsDoc(opsRaw);
+    const opsDoc = normalizeOpsParsed(this.decodeDoc(opsRaw, GIST_OPS_AAD));
     const nextOps = opsDoc.pendingOps.filter((o) => o.opId !== opId);
     if (nextOps.length === opsDoc.pendingOps.length) {
       return false;
     }
     opsDoc.pendingOps = nextOps;
     await this.patchFiles({
-      [GIST_OPS_FILE]: { content: JSON.stringify(opsDoc, null, 2) },
+      [GIST_OPS_FILE]: { content: this.encodeDoc(opsDoc, GIST_OPS_AAD) },
     });
     return true;
   }
@@ -709,7 +793,12 @@ export function createSyncClient(config: SyncConfig): SyncBackendClient {
     if (!config.gistId) {
       throw new Error('GitHub Gist ID is missing from sync configuration');
     }
-    return new GitHubGistClient(config.token, config.gistId, config.apiBaseUrl);
+    return new GitHubGistClient(
+      config.token,
+      config.gistId,
+      config.apiBaseUrl,
+      config.encryptionKey
+    );
   }
   return new RelayClient(config.relayUrl, config.token);
 }
@@ -1138,6 +1227,7 @@ export async function setupGitHubSync(
   token: string,
   options: {
     gistId?: string;
+    encryptionKey?: string;
     pwaUrl?: string;
     autoSync?: boolean;
     apiBaseUrl?: string;
@@ -1148,6 +1238,7 @@ export async function setupGitHubSync(
   pairingUrl: string;
   gistUrl: string;
   reusedExisting: boolean;
+  encrypted: boolean;
 }> {
   const trimmedToken = token.trim();
   if (!trimmedToken) {
@@ -1162,6 +1253,10 @@ export async function setupGitHubSync(
   const pwaUrl = options.pwaUrl?.trim()
     ? normalizeRelayUrl(options.pwaUrl)
     : DEFAULT_GITHUB_PWA_URL;
+  const explicitKey =
+    typeof options.encryptionKey === 'string' && options.encryptionKey.trim()
+      ? normalizeEncryptionKey(options.encryptionKey)
+      : undefined;
 
   const baseHeaders: Record<string, string> = {
     Authorization: `Bearer ${trimmedToken}`,
@@ -1205,22 +1300,101 @@ export async function setupGitHubSync(
   }
 
   const githubUser = typeof userJson.login === 'string' ? userJson.login.trim() : undefined;
+  const existingLocal = readSyncConfig();
   let gist: GitHubGistResponse | null = null;
   let reusedExisting = false;
+  let encryptionKey = explicitKey || '';
 
-  const ensureGistFilesInitialized = async (target: GitHubGistResponse) => {
+  const readSetupGistFileRaw = async (file: GitHubGistFile | null | undefined): Promise<string | null> => {
+    if (!file) return null;
+    if (file.truncated && typeof file.raw_url === 'string' && file.raw_url) {
+      const res = await fetch(file.raw_url, {
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(SYNC_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        throw new RelayRequestError(`Failed to read Gist file (HTTP ${res.status})`, res.status);
+      }
+      return await res.text();
+    }
+    return typeof file.content === 'string' ? file.content : null;
+  };
+
+  const ensureEncryptedGistFiles = async (target: GitHubGistResponse): Promise<string> => {
     const files = target.files || {};
+    const [snapsRaw, opsRaw] = await Promise.all([
+      readSetupGistFileRaw(files[GIST_SNAPSHOTS_FILE]),
+      readSetupGistFileRaw(files[GIST_OPS_FILE]),
+    ]);
+    const snapsInfo = inspectGistFileRaw(snapsRaw);
+    const opsInfo = inspectGistFileRaw(opsRaw);
+    const hasEncryptedFile = snapsInfo.kind === 'encrypted' || opsInfo.kind === 'encrypted';
+
+    const localKeyForGist =
+      existingLocal?.provider === 'github-gist' &&
+      existingLocal.gistId === target.id &&
+      existingLocal.encryptionKey
+        ? existingLocal.encryptionKey
+        : undefined;
+
+    let resolvedKey = explicitKey || localKeyForGist || '';
+    if (!resolvedKey) {
+      if (hasEncryptedFile) {
+        throw new RelayRequestError(
+          'Existing sync Gist is end-to-end encrypted. Paste the full pairing URL (#pair-gh=...&ek=...) or provide the encryption key (--key) from your first device.',
+          400
+        );
+      }
+      resolvedKey = generateEncryptionKey();
+    }
+
+    if (snapsInfo.kind === 'encrypted') {
+      if (!isEncryptedEnvelope(snapsInfo.parsed)) {
+        throw new RelayRequestError('Unsupported encrypted GitHub Gist snapshots format.', 400);
+      }
+      try {
+        decryptJsonPayload(snapsInfo.parsed, resolvedKey, GIST_SNAPSHOTS_AAD);
+      } catch {
+        throw new RelayRequestError(
+          'Encryption key does not match the existing encrypted GitHub Gist.',
+          400
+        );
+      }
+    }
+    if (opsInfo.kind === 'encrypted') {
+      if (!isEncryptedEnvelope(opsInfo.parsed)) {
+        throw new RelayRequestError('Unsupported encrypted GitHub Gist ops format.', 400);
+      }
+      try {
+        decryptJsonPayload(opsInfo.parsed, resolvedKey, GIST_OPS_AAD);
+      } catch {
+        throw new RelayRequestError(
+          'Encryption key does not match the existing encrypted GitHub Gist.',
+          400
+        );
+      }
+    }
+
     const patch: Record<string, { content: string }> = {};
-    if (!files[GIST_SNAPSHOTS_FILE]) {
+    if (snapsInfo.kind !== 'encrypted') {
+      const snapsDoc =
+        snapsInfo.kind === 'plaintext'
+          ? normalizeSnapshotsParsed(snapsInfo.parsed)
+          : { version: 1, projects: {} };
       patch[GIST_SNAPSHOTS_FILE] = {
-        content: JSON.stringify({ version: 1, projects: {} }, null, 2),
+        content: encryptJsonPayload(snapsDoc, resolvedKey, GIST_SNAPSHOTS_AAD),
       };
     }
-    if (!files[GIST_OPS_FILE]) {
+    if (opsInfo.kind !== 'encrypted') {
+      const opsDoc =
+        opsInfo.kind === 'plaintext'
+          ? normalizeOpsParsed(opsInfo.parsed)
+          : { version: 1, pendingOps: [] };
       patch[GIST_OPS_FILE] = {
-        content: JSON.stringify({ version: 1, pendingOps: [] }, null, 2),
+        content: encryptJsonPayload(opsDoc, resolvedKey, GIST_OPS_AAD),
       };
     }
+
     if (Object.keys(patch).length > 0) {
       const patchRes = await fetch(`${apiBase}/gists/${encodeURIComponent(target.id)}`, {
         method: 'PATCH',
@@ -1230,11 +1404,12 @@ export async function setupGitHubSync(
       });
       if (!patchRes.ok) {
         throw new RelayRequestError(
-          `Could not initialize cork sync files inside Gist ${target.id} (HTTP ${patchRes.status}). Make sure your token has Gists read/write permission.`,
+          `Could not initialize encrypted cork sync files inside Gist ${target.id} (HTTP ${patchRes.status}). Make sure your token has Gists read/write permission.`,
           patchRes.status
         );
       }
     }
+    return resolvedKey;
   };
 
   if (options.gistId && options.gistId.trim()) {
@@ -1253,7 +1428,7 @@ export async function setupGitHubSync(
     }
     gist = (await gRes.json()) as GitHubGistResponse;
     reusedExisting = true;
-    await ensureGistFilesInitialized(gist);
+    encryptionKey = await ensureEncryptedGistFiles(gist);
   } else {
     const listRes = await fetch(`${apiBase}/gists?per_page=100`, {
       headers: baseHeaders,
@@ -1276,10 +1451,21 @@ export async function setupGitHubSync(
       : undefined;
 
     if (match) {
-      gist = match;
+      const fullRes = await fetch(`${apiBase}/gists/${encodeURIComponent(match.id)}`, {
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(SYNC_TIMEOUT_MS),
+      });
+      if (!fullRes.ok) {
+        throw new RelayRequestError(
+          `Failed to load GitHub Gist "${match.id}" (HTTP ${fullRes.status}).`,
+          fullRes.status
+        );
+      }
+      gist = (await fullRes.json()) as GitHubGistResponse;
       reusedExisting = true;
-      await ensureGistFilesInitialized(gist);
+      encryptionKey = await ensureEncryptedGistFiles(gist);
     } else {
+      encryptionKey = explicitKey || generateEncryptionKey();
       const createRes = await fetch(`${apiBase}/gists`, {
         method: 'POST',
         headers: { ...baseHeaders, 'Content-Type': 'application/json' },
@@ -1288,10 +1474,18 @@ export async function setupGitHubSync(
           public: false,
           files: {
             [GIST_SNAPSHOTS_FILE]: {
-              content: JSON.stringify({ version: 1, projects: {} }, null, 2),
+              content: encryptJsonPayload(
+                { version: 1, projects: {} },
+                encryptionKey,
+                GIST_SNAPSHOTS_AAD
+              ),
             },
             [GIST_OPS_FILE]: {
-              content: JSON.stringify({ version: 1, pendingOps: [] }, null, 2),
+              content: encryptJsonPayload(
+                { version: 1, pendingOps: [] },
+                encryptionKey,
+                GIST_OPS_AAD
+              ),
             },
           },
         }),
@@ -1310,7 +1504,7 @@ export async function setupGitHubSync(
   }
 
   const gistUrl = gist.html_url || `https://gist.github.com/${gist.id}`;
-  const client = new GitHubGistClient(trimmedToken, gist.id, explicitApiBase);
+  const client = new GitHubGistClient(trimmedToken, gist.id, explicitApiBase, encryptionKey);
   const state = await client.fetchState();
 
   const config = writeSyncConfig({
@@ -1322,6 +1516,7 @@ export async function setupGitHubSync(
     gistId: gist.id,
     githubUser,
     pwaUrl,
+    encryptionKey,
     ...(explicitApiBase ? { apiBaseUrl: explicitApiBase } : {}),
   });
 
@@ -1331,6 +1526,36 @@ export async function setupGitHubSync(
     pairingUrl: buildConfigPairingUrl(config),
     gistUrl,
     reusedExisting,
+    encrypted: true,
+  };
+}
+
+export async function enableGitHubEncryption(): Promise<{
+  config: SyncConfig;
+  alreadyEncrypted: boolean;
+  pairingUrl: string;
+}> {
+  const cfg = readSyncConfig();
+  if (!cfg || cfg.provider !== 'github-gist' || !cfg.gistId) {
+    throw new RelayRequestError('GitHub Gist sync is not configured.', 400);
+  }
+  if (cfg.encryptionKey) {
+    return {
+      config: cfg,
+      alreadyEncrypted: true,
+      pairingUrl: buildConfigPairingUrl(cfg),
+    };
+  }
+  const res = await setupGitHubSync(cfg.token, {
+    gistId: cfg.gistId,
+    pwaUrl: cfg.pwaUrl,
+    autoSync: cfg.autoSync,
+    apiBaseUrl: cfg.apiBaseUrl,
+  });
+  return {
+    config: res.config,
+    alreadyEncrypted: false,
+    pairingUrl: res.pairingUrl,
   };
 }
 
@@ -1344,6 +1569,7 @@ export interface SyncStatusReport {
     githubUser?: string;
     pwaUrl?: string;
     gistUrl?: string;
+    encrypted?: boolean;
   } | null;
   relayReachable: boolean;
   relayError?: string;
@@ -1404,6 +1630,7 @@ export async function getSyncStatus(): Promise<SyncStatusReport> {
           ...(config.gistId ? { gistId: config.gistId } : {}),
           ...(config.githubUser ? { githubUser: config.githubUser } : {}),
           ...(config.pwaUrl ? { pwaUrl: config.pwaUrl } : {}),
+          ...(provider === 'github-gist' ? { encrypted: Boolean(config.encryptionKey) } : {}),
           ...(provider === 'github-gist' && config.gistId
             ? { gistUrl: config.relayUrl || `https://gist.github.com/${config.gistId}` }
             : {}),

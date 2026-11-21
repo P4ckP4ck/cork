@@ -131,9 +131,9 @@ Browse all registered projects, add tasks, and **answer agent questions** on you
 
 Click **Mobile sync** in the desktop web UI header (or run `cork sync wizard`) for a step-by-step guided setup with exact links, local QR code generation, and Android/iOS install instructions.
 
-### Option 1: GitHub Gist + Android APK / GitHub Pages (Recommended — Zero Server)
+### Option 1: GitHub Gist + Android APK / GitHub Pages (Recommended — Zero Server, E2E Encrypted)
 
-Works on Android and iOS with no server to run and works even when your computer is turned off:
+Works on Android and iOS with no server to run and works even when your computer is turned off. All board snapshots and mobile operations are **end-to-end encrypted (`AES-256-GCM`)** on your device before being written to your secret GitHub Gist, so neither GitHub nor anyone with the URL can read your tasks without the pairing key.
 
 1. Create a GitHub token with the `gist` scope (or click **Mobile sync** → **GitHub Gist** in the web UI for a pre-filled 1-click link).
 2. Run the setup (or complete the web UI wizard):
@@ -143,7 +143,7 @@ Works on Android and iOS with no server to run and works even when your computer
    cork sync --all
    ```
 
-3. Scan the printed QR code using the **Scan QR Code** button inside the Android app (`cork-android.apk`), or scan with your phone camera to install the PWA (**Install App** on Android Chrome / **Share → Add to Home Screen** on iOS Safari).
+3. Scan the printed QR code using the **Scan QR Code** button inside the Android app (`cork-android.apk`), or scan with your phone camera to install the PWA (**Install App** on Android Chrome / **Share → Add to Home Screen** on iOS Safari). The QR link carries the E2E decryption key in its URL `#fragment`.
 
 ### Option 2: Built-in Self-Hosted Relay + Tailscale (Private & Direct)
 

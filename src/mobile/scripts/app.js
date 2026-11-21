@@ -16,7 +16,7 @@
   let activeSheet = null; // { kind: 'quick-add' | 'edit' | 'settings', ... }
   let pairingError = '';
   let pairingTab = 'github-gist'; // 'github-gist' | 'relay'
-  let pairingDraft = { url: '', token: '', gistId: '' };
+  let pairingDraft = { url: '', token: '', gistId: '', encryptionKey: '' };
   let toastTimer = null;
   let deferredInstallPrompt = null;
   let installBannerDismissed = false;
@@ -86,7 +86,12 @@
     const active = cfg || config;
     if (!active) return null;
     if (active.provider === 'github-gist') {
-      return new MobileGitHubGistClient(active.token, active.gistId, active.apiBaseUrl);
+      return new MobileGitHubGistClient(
+        active.token,
+        active.gistId,
+        active.apiBaseUrl,
+        active.encryptionKey
+      );
     }
     return new MobileRelayClient(active.relayUrl, active.token);
   }
@@ -189,6 +194,8 @@
       isSyncing = false;
       if (err && err.status === 401) {
         showToast('Authentication failed — check token in Settings', null, null, 4500);
+      } else if (err && err.status === 400) {
+        showToast((err && err.message) || 'Encryption key error — check Settings', null, null, 5000);
       } else {
         isOnline = false;
         if (!silent) {
@@ -503,6 +510,10 @@
           '    <div class="field-group">' +
           '      <label class="field-label" for="pair-gh-gist">Gist ID</label>' +
           '      <input id="pair-gh-gist" class="input" type="text" placeholder="32-char secret Gist ID" value="' + esc(pairingDraft.gistId) + '" required autocomplete="off" />' +
+          '    </div>' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="pair-gh-key">Encryption Key (auto-filled by QR)</label>' +
+          '      <input id="pair-gh-key" class="input" type="password" placeholder="43-char AES-256-GCM E2E key" value="' + esc(pairingDraft.encryptionKey) + '" autocomplete="off" />' +
           '    </div>'
         : '    <div class="field-group">' +
           '      <label class="field-label" for="pair-url">Relay URL (optional if same host)</label>' +
@@ -754,6 +765,7 @@
       token: pairInfo.token,
       gistId: pairInfo.gistId || '',
       apiBaseUrl: pairInfo.apiBaseUrl || '',
+      encryptionKey: pairInfo.encryptionKey || '',
     };
     try {
       const client = getClient(candidate);
@@ -776,6 +788,7 @@
         url: pairInfo.relayUrl || '',
         token: pairInfo.token || '',
         gistId: pairInfo.gistId || '',
+        encryptionKey: pairInfo.encryptionKey || '',
       };
       const msg =
         err && err.status === 401
@@ -1189,7 +1202,10 @@
     if (activeSheet.kind === 'settings') {
       const isGh = config && config.provider === 'github-gist';
       const syncDisplay = isGh
-        ? 'Provider: GitHub Gist (' + config.gistId + ')'
+        ? 'Provider: GitHub Gist (' +
+          config.gistId +
+          ')\nEncryption: ' +
+          (config.encryptionKey ? 'End-to-end encrypted (AES-256-GCM)' : 'Not encrypted (legacy)')
         : 'Relay: ' + ((config && config.relayUrl) || window.location.origin);
       panel.innerHTML =
         '<div class="sheet-handle"></div>' +
@@ -1401,6 +1417,9 @@
             'pair-gh=' + encodeURIComponent(config.token),
             'gist=' + encodeURIComponent(config.gistId),
           ];
+          if (config.encryptionKey) {
+            parts.push('ek=' + encodeURIComponent(config.encryptionKey));
+          }
           if (config.apiBaseUrl) {
             parts.push('api=' + encodeURIComponent(config.apiBaseUrl));
           }
@@ -1452,6 +1471,8 @@
       pairingDraft.token = el.value;
     } else if (el.id === 'pair-gh-gist') {
       pairingDraft.gistId = el.value;
+    } else if (el.id === 'pair-gh-key') {
+      pairingDraft.encryptionKey = el.value;
     } else if (activeSheet && activeSheet.kind === 'quick-add') {
       if (el.id === 'qa-title') activeSheet.title = el.value;
       if (el.id === 'qa-desc') activeSheet.description = el.value;
@@ -1488,8 +1509,10 @@
       if (pairingTab === 'github-gist') {
         const tokInput = document.getElementById('pair-gh-token');
         const gistInput = document.getElementById('pair-gh-gist');
+        const keyInput = document.getElementById('pair-gh-key');
         const token = tokInput ? tokInput.value.trim() : '';
         const gistId = gistInput ? gistInput.value.trim() : '';
+        const encryptionKey = keyInput ? keyInput.value.trim() : '';
         if (!token || !gistId) {
           pairingError = 'Both GitHub token and Gist ID are required.';
           renderMain();
@@ -1501,6 +1524,7 @@
           token,
           gistId,
           apiBaseUrl: '',
+          encryptionKey,
         };
       } else {
         const urlInput = document.getElementById('pair-url');
@@ -1518,6 +1542,7 @@
           token,
           gistId: '',
           apiBaseUrl: '',
+          encryptionKey: '',
         };
       }
 

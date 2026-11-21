@@ -2,7 +2,7 @@
 
 Capacitor Android wrapper around `dist/mobile-pages/`, featuring:
 - **Built-in QR code scanner** (`Scan QR Code` on the pairing screen — works without hosting GitHub Pages).
-- **Zero-server GitHub Gist sync** and **Self-Hosted Relay / Tailscale sync**.
+- **End-to-end encrypted (`AES-256-GCM`) GitHub Gist sync** and **Self-Hosted Relay / Tailscale sync**.
 - **Native Android hardware back navigation** and `cork://` deep-link support.
 
 ## Building via GitHub Actions (Recommended)

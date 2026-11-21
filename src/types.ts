@@ -166,6 +166,7 @@ export interface SyncConfig {
   githubUser?: string;
   pwaUrl?: string;
   apiBaseUrl?: string;
+  encryptionKey?: string;
 }
 
 export interface ProjectSyncState {

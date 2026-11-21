@@ -4,6 +4,103 @@ const MOBILE_CONFIG_KEY = 'cork_mobile_config';
 const MOBILE_CACHE_KEY = 'cork_mobile_cache';
 const MOBILE_OUTBOX_KEY = 'cork_mobile_outbox';
 const MOBILE_THEME_KEY = 'cork_mobile_theme';
+const MOBILE_E2E_SNAPSHOTS_AAD = 'cork-e2e-v1:cork-snapshots.json';
+const MOBILE_E2E_OPS_AAD = 'cork-e2e-v1:cork-ops.json';
+
+function bytesToBase64Url(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, slice);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(raw) {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) {
+    throw new Error('Base64 value is required');
+  }
+  const b64 = cleaned.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64 + '==='.slice((b64.length + 3) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function isEncryptedEnvelope(value) {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      value.corkEncrypted === 1 &&
+      value.alg === 'A256GCM' &&
+      typeof value.iv === 'string' &&
+      value.iv.length > 0 &&
+      typeof value.ct === 'string' &&
+      value.ct.length > 0
+  );
+}
+
+async function importMobileAesKey(base64UrlKey) {
+  const subtle = typeof crypto !== 'undefined' && crypto && crypto.subtle;
+  if (!subtle) {
+    throw new Error('Web Crypto API is unavailable (requires HTTPS or the cork Android APK)');
+  }
+  const rawKey = base64UrlToBytes(base64UrlKey);
+  if (rawKey.length !== 32) {
+    throw new Error('Invalid E2E encryption key length');
+  }
+  return subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function encryptMobileJsonPayload(data, encryptionKey, aad) {
+  const key = await importMobileAesKey(encryptionKey);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encoded = new TextEncoder().encode(JSON.stringify(data));
+  const params = { name: 'AES-GCM', iv, tagLength: 128 };
+  if (aad) {
+    params.additionalData = new TextEncoder().encode(aad);
+  }
+  const encryptedBuf = await crypto.subtle.encrypt(params, key, encoded);
+  const ctBytes = new Uint8Array(encryptedBuf);
+  return JSON.stringify(
+    {
+      corkEncrypted: 1,
+      alg: 'A256GCM',
+      iv: bytesToBase64Url(iv),
+      ct: bytesToBase64Url(ctBytes),
+    },
+    null,
+    2
+  );
+}
+
+async function decryptMobileJsonPayload(envelope, encryptionKey, aad) {
+  if (!isEncryptedEnvelope(envelope)) {
+    throw new Error('Unsupported encrypted payload format');
+  }
+  const key = await importMobileAesKey(encryptionKey);
+  const iv = base64UrlToBytes(envelope.iv);
+  if (iv.length !== 12) {
+    throw new Error('Invalid AES-GCM IV');
+  }
+  const ctBytes = base64UrlToBytes(envelope.ct);
+  if (ctBytes.length < 16) {
+    throw new Error('Encrypted payload is truncated');
+  }
+  const params = { name: 'AES-GCM', iv, tagLength: 128 };
+  if (aad) {
+    params.additionalData = new TextEncoder().encode(aad);
+  }
+  const decryptedBuf = await crypto.subtle.decrypt(params, key, ctBytes);
+  const jsonText = new TextDecoder().decode(decryptedBuf);
+  return JSON.parse(jsonText);
+}
 
 function normalizeRelayUrlInput(raw) {
   if (typeof raw !== 'string') return '';
@@ -34,11 +131,13 @@ function extractPairingFromHash(hash) {
   const gistId = params.get('gist');
   if (ghToken && ghToken.trim() && gistId && gistId.trim()) {
     const apiBase = params.get('api');
+    const ek = params.get('ek') || params.get('key');
     return {
       provider: 'github-gist',
       token: ghToken.trim(),
       gistId: gistId.trim(),
       apiBaseUrl: apiBase && apiBase.trim() ? normalizeRelayUrlInput(apiBase) : '',
+      encryptionKey: ek && ek.trim() ? ek.trim() : '',
       relayUrl: '',
     };
   }
@@ -52,6 +151,7 @@ function extractPairingFromHash(hash) {
       relayUrl: urlParam && urlParam.trim() ? normalizeRelayUrlInput(urlParam) : '',
       gistId: '',
       apiBaseUrl: '',
+      encryptionKey: '',
     };
   }
 
@@ -92,11 +192,13 @@ function parseScannedPairingUrl(rawText) {
   const gistId = params.get('gist');
   if (ghToken && ghToken.trim() && gistId && gistId.trim()) {
     const apiBase = params.get('api');
+    const ek = params.get('ek') || params.get('key');
     return {
       provider: 'github-gist',
       token: ghToken.trim(),
       gistId: gistId.trim(),
       apiBaseUrl: apiBase && apiBase.trim() ? normalizeRelayUrlInput(apiBase) : '',
+      encryptionKey: ek && ek.trim() ? ek.trim() : '',
       relayUrl: '',
     };
   }
@@ -117,6 +219,7 @@ function parseScannedPairingUrl(rawText) {
       relayUrl: resolvedUrl,
       gistId: '',
       apiBaseUrl: '',
+      encryptionKey: '',
     };
   }
 
@@ -389,6 +492,7 @@ function createMobileSyncStore(storageObj) {
         token: cfg.token.trim(),
         gistId,
         apiBaseUrl: normalizeRelayUrlInput(cfg.apiBaseUrl || ''),
+        encryptionKey: typeof cfg.encryptionKey === 'string' ? cfg.encryptionKey.trim() : '',
       };
     },
     saveConfig(config) {
@@ -399,6 +503,7 @@ function createMobileSyncStore(storageObj) {
         token: String(config.token || '').trim(),
         gistId: typeof config.gistId === 'string' ? config.gistId.trim() : '',
         apiBaseUrl: normalizeRelayUrlInput(config.apiBaseUrl || ''),
+        encryptionKey: typeof config.encryptionKey === 'string' ? config.encryptionKey.trim() : '',
       };
       writeJson(MOBILE_CONFIG_KEY, clean);
       return clean;
@@ -516,10 +621,11 @@ class MobileRelayClient {
 }
 
 class MobileGitHubGistClient {
-  constructor(token, gistId, apiBaseUrl) {
+  constructor(token, gistId, apiBaseUrl, encryptionKey) {
     this.token = String(token || '').trim();
     this.gistId = String(gistId || '').trim();
     this.apiBaseUrl = normalizeRelayUrlInput(apiBaseUrl || '') || 'https://api.github.com';
+    this.encryptionKey = typeof encryptionKey === 'string' ? encryptionKey.trim() : '';
   }
 
   headers(hasBody) {
@@ -578,26 +684,62 @@ class MobileGitHubGistClient {
     return typeof fileObj.content === 'string' ? fileObj.content : null;
   }
 
-  parseSnapshots(raw) {
-    if (!raw) return {};
+  async decodeGistDoc(raw, aad) {
+    if (!raw || !raw.trim()) return null;
+    let parsed;
     try {
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed.projects === 'object' && !Array.isArray(parsed.projects)
-        ? parsed.projects
-        : {};
+      parsed = JSON.parse(raw);
     } catch {
-      return {};
+      return null;
     }
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Object.prototype.hasOwnProperty.call(parsed, 'corkEncrypted')
+    ) {
+      if (!isEncryptedEnvelope(parsed)) {
+        const err = new Error('Unsupported encrypted GitHub Gist format.');
+        err.status = 400;
+        throw err;
+      }
+      if (!this.encryptionKey) {
+        const err = new Error(
+          'This GitHub Gist is end-to-end encrypted. Scan the full QR code from cork or enter the E2E encryption key.'
+        );
+        err.status = 400;
+        throw err;
+      }
+      try {
+        return await decryptMobileJsonPayload(parsed, this.encryptionKey, aad);
+      } catch {
+        const err = new Error(
+          'Failed to decrypt GitHub Gist (wrong encryption key or corrupted data). Re-scan the QR code from cork.'
+        );
+        err.status = 400;
+        throw err;
+      }
+    }
+    return parsed;
   }
 
-  parseOps(raw) {
-    if (!raw) return [];
-    try {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed && parsed.pendingOps) ? parsed.pendingOps : [];
-    } catch {
-      return [];
+  async encodeGistDoc(doc, aad) {
+    if (this.encryptionKey) {
+      return encryptMobileJsonPayload(doc, this.encryptionKey, aad);
     }
+    return JSON.stringify(doc, null, 2);
+  }
+
+  normalizeSnapshots(parsed) {
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed && typeof parsed.projects === 'object' && !Array.isArray(parsed.projects)
+      ? parsed.projects
+      : {};
+  }
+
+  normalizeOps(parsed) {
+    if (!parsed || typeof parsed !== 'object') return [];
+    return Array.isArray(parsed.pendingOps) ? parsed.pendingOps : [];
   }
 
   async fetchState() {
@@ -607,8 +749,12 @@ class MobileGitHubGistClient {
       this.readGistFile(files['cork-snapshots.json']),
       this.readGistFile(files['cork-ops.json']),
     ]);
-    const projectsMap = this.parseSnapshots(snapsRaw);
-    const pendingOps = this.parseOps(opsRaw);
+    const [snapsParsed, opsParsed] = await Promise.all([
+      this.decodeGistDoc(snapsRaw, MOBILE_E2E_SNAPSHOTS_AAD),
+      this.decodeGistDoc(opsRaw, MOBILE_E2E_OPS_AAD),
+    ]);
+    const projectsMap = this.normalizeSnapshots(snapsParsed);
+    const pendingOps = this.normalizeOps(opsParsed);
     return {
       projects: Object.values(projectsMap),
       pendingOps,
@@ -621,7 +767,8 @@ class MobileGitHubGistClient {
     const gist = await this.request('GET', '/gists/' + encodeURIComponent(this.gistId));
     const files = (gist && gist.files) || {};
     const opsRaw = await this.readGistFile(files['cork-ops.json']);
-    const pendingOps = this.parseOps(opsRaw);
+    const opsParsed = await this.decodeGistDoc(opsRaw, MOBILE_E2E_OPS_AAD);
+    const pendingOps = this.normalizeOps(opsParsed);
     const seen = new Set(pendingOps.map((o) => o && o.opId));
     let accepted = 0;
     for (const op of ops) {
@@ -631,11 +778,10 @@ class MobileGitHubGistClient {
       accepted++;
     }
     if (accepted > 0) {
+      const content = await this.encodeGistDoc({ version: 1, pendingOps }, MOBILE_E2E_OPS_AAD);
       await this.request('PATCH', '/gists/' + encodeURIComponent(this.gistId), {
         files: {
-          'cork-ops.json': {
-            content: JSON.stringify({ version: 1, pendingOps }, null, 2),
-          },
+          'cork-ops.json': { content },
         },
       });
     }
@@ -646,18 +792,21 @@ class MobileGitHubGistClient {
     const gist = await this.request('GET', '/gists/' + encodeURIComponent(this.gistId));
     const files = (gist && gist.files) || {};
     const opsRaw = await this.readGistFile(files['cork-ops.json']);
-    const pendingOps = this.parseOps(opsRaw);
+    const opsParsed = await this.decodeGistDoc(opsRaw, MOBILE_E2E_OPS_AAD);
+    const pendingOps = this.normalizeOps(opsParsed);
     const nextOps = pendingOps.filter((o) => o && o.opId !== opId);
     if (nextOps.length === pendingOps.length) {
       const err = new Error('Operation not found');
       err.status = 404;
       throw err;
     }
+    const content = await this.encodeGistDoc(
+      { version: 1, pendingOps: nextOps },
+      MOBILE_E2E_OPS_AAD
+    );
     await this.request('PATCH', '/gists/' + encodeURIComponent(this.gistId), {
       files: {
-        'cork-ops.json': {
-          content: JSON.stringify({ version: 1, pendingOps: nextOps }, null, 2),
-        },
+        'cork-ops.json': { content },
       },
     });
     return { ok: true, opId };

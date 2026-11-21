@@ -18,6 +18,7 @@ let syncWizardState = {
   embeddedRelayInfo: null,
   ghToken: '',
   ghGistId: '',
+  ghEncryptionKey: '',
   ghPwaUrl: '',
   autoSync: true,
   tsRelayUrl: '',
@@ -245,17 +246,27 @@ async function submitSyncWizardSetup(method) {
   try {
     let payload;
     if (method === 'github-gist') {
-      const token = (syncWizardState.ghToken || '').trim();
-      if (!token) {
+      const tokenInput = (syncWizardState.ghToken || '').trim();
+      if (!tokenInput) {
         throw new Error('Please paste your GitHub token (with "gist" scope) first.');
       }
-      payload = {
-        provider: 'github-gist',
-        token,
-        gistId: (syncWizardState.ghGistId || '').trim() || undefined,
-        pwaUrl: (syncWizardState.ghPwaUrl || '').trim() || undefined,
-        autoSync: syncWizardState.autoSync,
-      };
+      if (tokenInput.includes('#pair-gh=')) {
+        payload = {
+          provider: 'github-gist',
+          rawInput: tokenInput,
+          pwaUrl: (syncWizardState.ghPwaUrl || '').trim() || undefined,
+          autoSync: syncWizardState.autoSync,
+        };
+      } else {
+        payload = {
+          provider: 'github-gist',
+          token: tokenInput,
+          gistId: (syncWizardState.ghGistId || '').trim() || undefined,
+          encryptionKey: (syncWizardState.ghEncryptionKey || '').trim() || undefined,
+          pwaUrl: (syncWizardState.ghPwaUrl || '').trim() || undefined,
+          autoSync: syncWizardState.autoSync,
+        };
+      }
     } else if (method === 'tailscale') {
       const relayUrl = (syncWizardState.tsRelayUrl || '').trim();
       const token = (syncWizardState.tsToken || '').trim();
@@ -294,6 +305,7 @@ async function submitSyncWizardSetup(method) {
     syncWizardState.pairing = {
       configured: true,
       provider: res.provider,
+      encrypted: Boolean(res.encrypted),
       pairingUrl: res.pairingUrl,
       previewUrl: res.previewUrl,
       qrSvg: res.qrSvg,
@@ -412,6 +424,29 @@ async function handleDisconnectSync() {
   }
 }
 
+async function enableSyncEncryptionFromModal() {
+  if (syncWizardState.busy) return;
+  syncWizardState.busy = true;
+  syncWizardState.error = '';
+  renderSyncModal();
+
+  try {
+    const res = await api('/api/sync/encrypt', { method: 'POST', silent: true });
+    syncWizardState.showQrInDashboard = true;
+    await Promise.all([refreshSyncModalData(true), loadBoard(), loadProjects()]);
+    showToast(
+      res.alreadyEncrypted
+        ? 'GitHub Gist is already E2E encrypted.'
+        : 'E2E encryption enabled! Re-scan the QR code on your phone.'
+    );
+  } catch (err) {
+    syncWizardState.error = err?.message || 'Could not enable E2E encryption.';
+  } finally {
+    syncWizardState.busy = false;
+    renderSyncModal();
+  }
+}
+
 function renderInstallInstructionsHtml(pairing) {
   const isIos = syncWizardState.platform === 'ios';
   const links = syncWizardState.env?.links || {};
@@ -447,7 +482,11 @@ function renderInstallInstructionsHtml(pairing) {
           <button type="button" class="btn" onclick="copyToClipboard(${esc(JSON.stringify(pairing?.pairingUrl || ''))}, 'Pairing link copied')">Copy Pairing Link</button>
           ${pairing?.previewUrl ? `<a class="btn" href="${esc(pairing.previewUrl)}" target="_blank" rel="noopener noreferrer">Preview Mobile App ↗</a>` : ''}
         </div>
-        <div class="answer-hint">Generated locally — your token stays on this computer.</div>
+        <div class="answer-hint">${
+          isGitHub && pairing?.encrypted
+            ? 'Generated locally — includes your E2E decryption key in the URL fragment (never sent to servers).'
+            : 'Generated locally — your token stays on this computer.'
+        }</div>
       </div>
     </div>
   `;
@@ -465,7 +504,7 @@ function renderSyncWizardStep2Html() {
           <div class="sync-guide-step-head">
             <span>Step 1 — Create a GitHub token (only needs <code>gist</code> permission)</span>
           </div>
-          <p>This creates one private secret Gist on your GitHub account as a free, zero-server sync mailbox.</p>
+          <p>Tasks are <strong>end-to-end encrypted (AES-256-GCM)</strong> on your device before being stored in a secret GitHub Gist — neither GitHub nor anyone with the URL can read them.</p>
           <div class="sync-link-row">
             <a class="btn btn-primary" href="${esc(links.githubTokenUrl || 'https://github.com/settings/tokens/new?scopes=gist&description=cork-mobile-sync')}" target="_blank" rel="noopener noreferrer">Create Classic Token (pre-filled) ↗</a>
             <a class="btn" href="${esc(links.githubFineGrainedUrl || 'https://github.com/settings/personal-access-tokens/new')}" target="_blank" rel="noopener noreferrer">Fine-grained PAT ↗</a>
@@ -474,10 +513,10 @@ function renderSyncWizardStep2Html() {
 
         <div class="sync-guide-step">
           <div class="sync-guide-step-head">
-            <span>Step 2 — Paste token &amp; connect</span>
+            <span>Step 2 — Paste token (or full pairing link from another PC)</span>
           </div>
           <div class="field">
-            <label for="sw-gh-token">GitHub Personal Access Token</label>
+            <label for="sw-gh-token">GitHub Personal Access Token (or <code>#pair-gh=...</code> URL)</label>
             <input type="password" id="sw-gh-token" placeholder="ghp_... or github_pat_..." value="${esc(syncWizardState.ghToken)}" oninput="syncWizardState.ghToken = this.value" />
           </div>
           <label class="agent-checkbox-row">
@@ -486,12 +525,16 @@ function renderSyncWizardStep2Html() {
           </label>
           <details class="agent-snippet-details">
             <summary class="agent-snippet-summary">
-              <span>Advanced (existing Gist ID or custom Mobile PWA URL)</span>
+              <span>Advanced (existing Gist ID, E2E key for a 2nd PC, or Mobile PWA URL)</span>
             </summary>
             <div style="padding:10px; display:flex; flex-direction:column; gap:10px; border-top:1px solid var(--border);">
               <div class="field">
                 <label for="sw-gh-gist">Existing Gist ID (optional)</label>
                 <input type="text" id="sw-gh-gist" placeholder="Leave blank to auto-create / auto-reuse" value="${esc(syncWizardState.ghGistId)}" oninput="syncWizardState.ghGistId = this.value" />
+              </div>
+              <div class="field">
+                <label for="sw-gh-key">Encryption Key (optional — paste only if connecting a 2nd PC)</label>
+                <input type="password" id="sw-gh-key" placeholder="Auto-generated for new Gists (43-char base64url)" value="${esc(syncWizardState.ghEncryptionKey)}" oninput="syncWizardState.ghEncryptionKey = this.value" />
               </div>
               <div class="field">
                 <label for="sw-gh-pwa">Mobile App URL (GitHub Pages)</label>
@@ -639,9 +682,9 @@ function renderSyncWizardHtml() {
         <button type="button" class="sync-method-card ${syncWizardState.method === 'github-gist' ? 'selected' : ''}" onclick="selectSyncMethod('github-gist')">
           <div class="sync-method-top">
             <span class="sync-method-title">GitHub Gist (No Server Needed)</span>
-            <span class="sync-method-badge is-good">Recommended · Easiest</span>
+            <span class="sync-method-badge is-good">Recommended · E2E Encrypted</span>
           </div>
-          <div class="sync-method-desc">Syncs Android/iOS &amp; PC through one private secret Gist on your GitHub account — works even when your PC is off. Only needs a GitHub token.</div>
+          <div class="sync-method-desc">End-to-end encrypted (<code>AES-256-GCM</code>) sync through one secret Gist on your GitHub account — works even when your PC is off. Only needs a GitHub token.</div>
         </button>
 
         <button type="button" class="sync-method-card ${syncWizardState.method === 'tailscale' ? 'selected' : ''}" onclick="selectSyncMethod('tailscale')">
@@ -731,6 +774,16 @@ function renderSyncDashboardHtml() {
             : `<code>${esc(cfg.relayUrl)}</code>`}
         </span>
       </div>
+      ${isGitHub ? `
+        <div class="sync-summary-row">
+          <span class="sync-summary-label">Encryption</span>
+          <span>
+            ${cfg.encrypted
+              ? `<span class="agent-badge agent-badge-injected">End-to-end encrypted (AES-256-GCM)</span>`
+              : `<span class="agent-badge agent-badge-exists">Not encrypted (legacy)</span> <button type="button" class="btn" style="padding:2px 8px;font-size:11px;margin-left:6px;" ${syncWizardState.busy ? 'disabled' : ''} onclick="enableSyncEncryptionFromModal()">Enable E2E Encryption</button>`}
+          </span>
+        </div>
+      ` : ''}
       <div class="sync-summary-row">
         <span class="sync-summary-label">Status</span>
         <span class="agent-badge ${st.relayReachable ? 'agent-badge-injected' : 'agent-badge-exists'}">
