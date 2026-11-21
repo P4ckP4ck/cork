@@ -1,5 +1,6 @@
 export type Priority = 'low' | 'normal' | 'high';
 export type Actor = 'human' | 'agent';
+export type CardType = 'task' | 'question';
 
 export interface Category {
   id: string;
@@ -10,8 +11,11 @@ export interface Category {
 export interface Task {
   id: string;
   categoryId: string;
+  type: CardType;
   title: string;
   description: string;
+  answer?: string;
+  relatedTaskId?: string;
   priority: Priority;
   done: boolean;
   createdBy: Actor;
@@ -29,8 +33,11 @@ export interface ArchivedTask {
   id: string;
   categoryId: string;
   categoryName: string;
+  type?: CardType;
   title: string;
   description: string;
+  answer?: string;
+  relatedTaskId?: string;
   priority: Priority;
   createdBy: Actor;
   completedBy: Actor;
@@ -60,6 +67,7 @@ export interface ProjectSummary {
   exists: boolean;
   hasBoard: boolean;
   openCount: number;
+  unansweredQuestionCount?: number;
 }
 
 export interface RunningServerInfo {

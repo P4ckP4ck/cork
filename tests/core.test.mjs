@@ -282,6 +282,9 @@ function createUiHarness({ initialSearch = '', fetchHandler }) {
   switchProject,
   isSameProjectPath,
   renderSidebar,
+  renderBoard,
+  setView,
+  toggleQuestionsFilter,
   loadArchive,
   renderArchive,
   handleDeleteArchived,
@@ -358,16 +361,20 @@ describe('cork core test suite', () => {
     }
   });
 
-  it('t-104: default initialization creates only Backlog and Bugs categories', () => {
+  it('t-104: default initialization creates Backlog, Bugs, and Questions categories', () => {
     const tempDir = createProjectDir('t104-init-');
     const storage = new BoardStorage(tempDir);
     storage.ensureInitialized();
 
     const board = storage.readBoard();
-    assert.equal(board.categories.length, 2);
+    assert.equal(board.categories.length, 3);
     assert.deepEqual(
       board.categories.map((c) => c.name),
-      ['Backlog', 'Bugs']
+      ['Backlog', 'Bugs', 'Questions']
+    );
+    assert.equal(
+      board.categories.some((c) => c.id === 'cat-questions' && c.name === 'Questions'),
+      true
     );
     assert.equal(
       board.categories.some((c) => c.name === 'In Progress' || c.id === 'cat-in-progress'),
@@ -385,18 +392,19 @@ describe('cork core test suite', () => {
     const initial = storage.readBoard();
     const backlogCat = initial.categories.find((c) => c.name === 'Backlog');
     const bugsCat = initial.categories.find((c) => c.name === 'Bugs');
-    assert.ok(backlogCat && bugsCat);
+    const questionsCat = initial.categories.find((c) => c.name === 'Questions');
+    assert.ok(backlogCat && bugsCat && questionsCat);
 
-    storage.reorderCategories([bugsCat.id, backlogCat.id]);
+    storage.reorderCategories([bugsCat.id, questionsCat.id, backlogCat.id]);
 
     const afterStorageReorder = new BoardStorage(tempDir).readBoard();
     assert.deepEqual(
       afterStorageReorder.categories.map((c) => c.id),
-      [bugsCat.id, backlogCat.id]
+      [bugsCat.id, questionsCat.id, backlogCat.id]
     );
     assert.deepEqual(
       afterStorageReorder.categories.map((c) => c.order),
-      [0, 1]
+      [0, 1, 2]
     );
 
     const handle = await startServer(storage, {
@@ -411,7 +419,7 @@ describe('cork core test suite', () => {
       const res = await requestJson(url, {
         method: 'PATCH',
         body: {
-          orderedIds: [backlogCat.id, bugsCat.id],
+          orderedIds: [backlogCat.id, bugsCat.id, questionsCat.id],
         },
       });
       assert.equal(res.status, 200);
@@ -419,11 +427,11 @@ describe('cork core test suite', () => {
       const afterHttpReorder = new BoardStorage(tempDir).readBoard();
       assert.deepEqual(
         afterHttpReorder.categories.map((c) => c.id),
-        [backlogCat.id, bugsCat.id]
+        [backlogCat.id, bugsCat.id, questionsCat.id]
       );
       assert.deepEqual(
         afterHttpReorder.categories.map((c) => c.order),
-        [0, 1]
+        [0, 1, 2]
       );
     } finally {
       await handle.close();
@@ -1170,5 +1178,420 @@ describe('cork core test suite', () => {
     assert.ok(helpOutput.includes('cork init-agent'));
     assert.ok(helpOutput.includes('cork [serve]'));
     assert.equal(/cboard/i.test(helpOutput), false);
+  });
+
+  it('agent questions: storage lifecycle, auto-creating Questions column, legacy normalization, and archive/reopen', () => {
+    // 1. Legacy board without Questions column auto-normalizes type='task' and auto-creates Questions on askQuestion
+    const legacyBoardDir = createProjectDir('q-legacy-');
+    const corkDir = path.join(legacyBoardDir, '.cork');
+    fs.mkdirSync(corkDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(corkDir, 'backlog.jsonc'),
+      JSON.stringify({
+        version: 1,
+        nextTaskId: 102,
+        categories: [
+          { id: 'cat-backlog', name: 'Backlog', order: 0 },
+          { id: 'cat-bugs', name: 'Bugs', order: 1 },
+        ],
+        tasks: [
+          {
+            id: 't-101',
+            categoryId: 'cat-backlog',
+            title: 'Implement OAuth callback',
+            description: 'Needs redirect URL decision',
+            priority: 'high',
+            done: false,
+            createdBy: 'human',
+            updatedAt: '2026-11-20T00:00:00.000Z',
+          },
+        ],
+      }),
+      'utf-8'
+    );
+
+    const storage = new BoardStorage(legacyBoardDir);
+    const initialBoard = storage.readBoard();
+    assert.equal(initialBoard.tasks[0].type, 'task');
+    assert.equal(initialBoard.tasks[0].answer, undefined);
+
+    // Asking a question auto-creates the Questions category
+    const question = storage.askQuestion({
+      title: 'Should OAuth redirect to /app or /home?',
+      description: 'Option A: /app, Option B: /home',
+      relatedTaskId: 't-101',
+      priority: 'high',
+    });
+    assert.equal(question.type, 'question');
+    assert.equal(question.categoryId, 'cat-questions');
+    assert.equal(question.answer, '');
+    assert.equal(question.relatedTaskId, 't-101');
+    assert.equal(question.createdBy, 'agent');
+
+    const boardAfterAsk = storage.readBoard();
+    assert.equal(
+      boardAfterAsk.categories.some((c) => c.id === 'cat-questions' && c.name === 'Questions'),
+      true
+    );
+
+    // answerQuestion rejects non-question cards
+    assert.throws(() => storage.answerQuestion('t-101', 'Invalid'), /not a question card/);
+
+    // answerQuestion updates question answer
+    const answered = storage.answerQuestion(question.id, 'Redirect to /app');
+    assert.ok(answered);
+    assert.equal(answered.answer, 'Redirect to /app');
+
+    // updateTask can clear relatedTaskId and convert types cleanly
+    const task2 = storage.addTask({ title: 'Convertible item', category: 'Backlog' });
+    const convertedQ = storage.updateTask(task2.id, {
+      type: 'question',
+      answer: 'Draft answer',
+      relatedTaskId: 't-101',
+    });
+    assert.equal(convertedQ?.type, 'question');
+    assert.equal(convertedQ?.answer, 'Draft answer');
+    assert.equal(convertedQ?.relatedTaskId, 't-101');
+
+    const clearedRel = storage.updateTask(task2.id, { relatedTaskId: null });
+    assert.equal(clearedRel?.relatedTaskId, undefined);
+
+    const backToTask = storage.updateTask(task2.id, { type: 'task' });
+    assert.equal(backToTask?.type, 'task');
+    assert.equal(backToTask?.answer, undefined);
+    assert.equal(backToTask?.relatedTaskId, undefined);
+
+    // Archive and reopen preserve question type, answer, and relatedTaskId
+    const archived = storage.archiveDoneTasks('agent', question.id);
+    assert.equal(archived.length, 1);
+    assert.equal(archived[0].type, 'question');
+    assert.equal(archived[0].answer, 'Redirect to /app');
+    assert.equal(archived[0].relatedTaskId, 't-101');
+
+    const reopened = storage.reopenTask(question.id);
+    assert.ok(reopened);
+    assert.equal(reopened.type, 'question');
+    assert.equal(reopened.answer, 'Redirect to /app');
+    assert.equal(reopened.relatedTaskId, 't-101');
+    assert.equal(reopened.done, false);
+  });
+
+  it('agent questions: CLI commands (ask, answer, list filters, done, help) and agent instructions snippet', () => {
+    const cliDir = createProjectDir('q-cli-');
+    const storage = new BoardStorage(cliDir);
+    storage.ensureInitialized();
+    const task = storage.addTask({
+      title: 'Configure session lifetime',
+      category: 'Backlog',
+      priority: 'high',
+    });
+
+    const cliPath = path.join(repoRoot, 'dist', 'cli.js');
+    const runCli = (args) =>
+      execFileSync(process.execPath, [cliPath, ...args], {
+        cwd: cliDir,
+        env: { ...process.env, CORK_HOME: tempCorkHome },
+        encoding: 'utf-8',
+      });
+
+    // cork ask
+    const askJson = runCli([
+      'ask',
+      'What session TTL should we use?',
+      '-d',
+      '24h vs 7d',
+      '--for',
+      task.id,
+      '-p',
+      'high',
+      '--by',
+      'agent',
+    ]);
+    const asked = JSON.parse(askJson);
+    assert.equal(asked.type, 'question');
+    assert.equal(asked.categoryId, 'cat-questions');
+    assert.equal(asked.relatedTaskId, task.id);
+    assert.equal(asked.answer, '');
+    assert.equal(asked.createdBy, 'agent');
+
+    // cork list plain text highlights blocked task and unanswered question
+    const plainListBefore = runCli(['list']);
+    assert.ok(plainListBefore.includes(`[BLOCKED by ${asked.id}]`));
+    assert.ok(plainListBefore.includes(`[?] ${asked.id}`));
+    assert.ok(plainListBefore.includes('[UNANSWERED]'));
+
+    // cork list --type question --unanswered / --answered
+    const unansweredList = JSON.parse(
+      runCli(['list', '--json', '--type', 'question', '--unanswered'])
+    );
+    assert.equal(unansweredList.tasks.length, 1);
+    assert.equal(unansweredList.tasks[0].id, asked.id);
+
+    const answeredListBefore = JSON.parse(
+      runCli(['list', '--json', '--type', 'question', '--answered'])
+    );
+    assert.equal(answeredListBefore.tasks.length, 0);
+
+    // cork answer rejects non-question cards
+    assert.throws(() =>
+      execFileSync(process.execPath, [cliPath, 'answer', task.id, 'Should fail'], {
+        cwd: cliDir,
+        env: { ...process.env, CORK_HOME: tempCorkHome },
+        encoding: 'utf-8',
+        stdio: 'pipe',
+      })
+    );
+
+    // cork answer records human answer
+    const answered = JSON.parse(runCli(['answer', asked.id, 'Use 7d sliding sessions']));
+    assert.equal(answered.answer, 'Use 7d sliding sessions');
+
+    const plainListAfter = runCli(['list']);
+    assert.equal(plainListAfter.includes('[BLOCKED by'), false);
+    assert.ok(plainListAfter.includes(`[A] ${asked.id}`));
+    assert.ok(plainListAfter.includes('[ANSWERED]'));
+
+    const answeredListAfter = JSON.parse(
+      runCli(['list', '--json', '--type', 'question', '--answered'])
+    );
+    assert.equal(answeredListAfter.tasks.length, 1);
+    assert.equal(answeredListAfter.tasks[0].answer, 'Use 7d sliding sessions');
+
+    // cork done archives resolved question and preserves answer in archive
+    const doneRes = JSON.parse(runCli(['done', asked.id, '--by', 'agent']));
+    assert.equal(doneRes.type, 'question');
+    assert.equal(doneRes.answer, 'Use 7d sliding sessions');
+
+    const archOutput = runCli(['archived']);
+    assert.ok(archOutput.includes(`[ARCHIVE] [Q] ${asked.id}`));
+
+    // help includes ask & answer
+    const helpOut = runCli(['--help']);
+    assert.ok(helpOut.includes('cork ask'));
+    assert.ok(helpOut.includes('cork answer'));
+
+    // Agent instructions snippet contains clarification guidance and avoids init-agent self-reference
+    const instr = getAgentInstructionStatus(cliDir);
+    assert.ok(instr.snippet.includes('cork ask'));
+    assert.ok(instr.snippet.includes('--for'));
+    assert.ok(instr.snippet.includes('Clarification'));
+    assert.equal(instr.snippet.includes('cork init-agent'), false);
+  });
+
+  it('agent questions: HTTP API CRUD and project unansweredQuestionCount stats', async () => {
+    const apiDir = createProjectDir('q-api-');
+    const storage = new BoardStorage(apiDir);
+    storage.ensureInitialized();
+    const t1 = storage.addTask({ title: 'Blocked task', category: 'Backlog' });
+    registerProject(apiDir);
+
+    const handle = await startServer(storage, {
+      port: 0,
+      shouldOpen: false,
+      registerAsSharedServer: false,
+    });
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+    const q = `project=${encodeURIComponent(apiDir)}`;
+
+    try {
+      const postRes = await requestJson(`${baseUrl}/api/tasks?${q}`, {
+        method: 'POST',
+        body: {
+          title: 'Use REST or GraphQL?',
+          description: 'Need API style confirmation',
+          type: 'question',
+          relatedTaskId: t1.id,
+          priority: 'high',
+          createdBy: 'agent',
+        },
+      });
+      assert.equal(postRes.status, 201);
+      assert.equal(postRes.data.type, 'question');
+      assert.equal(postRes.data.categoryId, 'cat-questions');
+      assert.equal(postRes.data.relatedTaskId, t1.id);
+      assert.equal(postRes.data.answer, '');
+
+      const qId = postRes.data.id;
+
+      const projRes1 = await requestJson(`${baseUrl}/api/projects`);
+      assert.equal(projRes1.status, 200);
+      const projEntry1 = findMatchingProjects(projRes1.data.projects, apiDir)[0];
+      assert.ok(projEntry1);
+      assert.equal(projEntry1.unansweredQuestionCount, 1);
+
+      const patchAnswerRes = await requestJson(
+        `${baseUrl}/api/tasks/${encodeURIComponent(qId)}?${q}`,
+        {
+          method: 'PATCH',
+          body: {
+            answer: 'Use REST for simplicity',
+          },
+        }
+      );
+      assert.equal(patchAnswerRes.status, 200);
+      assert.equal(patchAnswerRes.data.answer, 'Use REST for simplicity');
+
+      const projRes2 = await requestJson(`${baseUrl}/api/projects`);
+      const projEntry2 = findMatchingProjects(projRes2.data.projects, apiDir)[0];
+      assert.equal(projEntry2.unansweredQuestionCount, 0);
+
+      const patchClearRel = await requestJson(
+        `${baseUrl}/api/tasks/${encodeURIComponent(qId)}?${q}`,
+        {
+          method: 'PATCH',
+          body: {
+            relatedTaskId: null,
+          },
+        }
+      );
+      assert.equal(patchClearRel.status, 200);
+      assert.equal(patchClearRel.data.relatedTaskId, undefined);
+    } finally {
+      unregisterProject(apiDir);
+      await handle.close();
+    }
+  });
+
+  it('agent questions: UI rendering across board, list, tiles, sidebar, and archive', async () => {
+    const flush = () => new Promise((r) => setTimeout(r, 15));
+    const projPath = 'C:\\Users\\patri\\PycharmProjects\\cork';
+
+    const boardData = {
+      projectName: 'cork',
+      projectPath: projPath,
+      files: { dir: '.cork', backlog: 'backlog.jsonc', archive: 'archive.json' },
+      board: {
+        categories: [
+          { id: 'cat-backlog', name: 'Backlog', order: 0 },
+          { id: 'cat-questions', name: 'Questions', order: 1 },
+        ],
+        tasks: [
+          {
+            id: 't-101',
+            categoryId: 'cat-backlog',
+            type: 'task',
+            title: 'Implement auth',
+            description: 'Needs decision',
+            priority: 'high',
+            done: false,
+            createdBy: 'human',
+            updatedAt: '2026-11-20T00:00:00.000Z',
+          },
+          {
+            id: 't-102',
+            categoryId: 'cat-questions',
+            type: 'question',
+            title: 'Which OAuth provider?',
+            description: 'GitHub vs Google',
+            answer: '',
+            relatedTaskId: 't-101',
+            priority: 'high',
+            done: false,
+            createdBy: 'agent',
+            updatedAt: '2026-11-20T00:00:00.000Z',
+          },
+          {
+            id: 't-103',
+            categoryId: 'cat-questions',
+            type: 'question',
+            title: 'Use strict CSP?',
+            description: '',
+            answer: 'Yes, enable strict CSP',
+            priority: 'normal',
+            done: false,
+            createdBy: 'agent',
+            updatedAt: '2026-11-20T00:00:00.000Z',
+          },
+        ],
+      },
+    };
+
+    const archiveItems = [
+      {
+        id: 't-99',
+        categoryId: 'cat-questions',
+        categoryName: 'Questions',
+        type: 'question',
+        title: 'Store tokens in cookie?',
+        description: 'HttpOnly vs localStorage',
+        answer: 'Use HttpOnly cookies',
+        relatedTaskId: 't-101',
+        priority: 'high',
+        createdBy: 'agent',
+        completedBy: 'agent',
+        completedAt: '2026-11-19T12:00:00.000Z',
+      },
+    ];
+
+    const harness = createUiHarness({
+      fetchHandler: async (url) => {
+        const parsed = new URL(url, 'http://127.0.0.1:4174');
+        if (parsed.pathname === '/api/projects') {
+          return {
+            status: 200,
+            body: {
+              defaultProject: projPath,
+              projects: [
+                {
+                  path: projPath,
+                  name: 'cork',
+                  exists: true,
+                  openCount: 3,
+                  unansweredQuestionCount: 1,
+                },
+              ],
+            },
+          };
+        }
+        if (parsed.pathname === '/api/board') {
+          return { status: 200, body: boardData };
+        }
+        if (parsed.pathname === '/api/archive') {
+          return { status: 200, body: { version: 1, archived: archiveItems } };
+        }
+        if (parsed.pathname === '/api/agent-instructions') {
+          return { status: 200, body: { projectDir: projPath, snippet: '', targets: [] } };
+        }
+        return { status: 404, body: { error: 'Not found' } };
+      },
+    });
+
+    await flush();
+
+    // Sidebar shows ?1 badge without inline handlers
+    const sidebarHtml = harness.getEl('project-list').innerHTML;
+    assert.ok(sidebarHtml.includes('class="project-question-badge"'));
+    assert.ok(sidebarHtml.includes('?1'));
+    assert.equal(sidebarHtml.includes('onclick='), false);
+
+    // Toolbar questions button updates with unanswered count
+    assert.equal(harness.getEl('filter-questions-label').textContent, '1 needs answer');
+    assert.equal(harness.getEl('filter-questions-btn').classList.contains('has-unanswered'), true);
+
+    // Board view renders question cards, status badges, and blocked link chips
+    const boardEl = harness.getEl('board-view');
+    assert.ok(boardEl.innerHTML.includes('card-question question-unanswered'));
+    assert.ok(boardEl.innerHTML.includes('card-question question-answered'));
+    assert.ok(boardEl.innerHTML.includes('Needs answer'));
+    assert.ok(boardEl.innerHTML.includes('Answered'));
+    assert.ok(boardEl.innerHTML.includes('Blocks t-101'));
+    assert.ok(boardEl.innerHTML.includes('Waiting on t-102'));
+    assert.ok(boardEl.innerHTML.includes('Yes, enable strict CSP'));
+
+    // List and Tiles views also render question/blocked indicators
+    harness.exports.setView('list');
+    assert.ok(boardEl.innerHTML.includes('list-row-question question-unanswered'));
+    assert.ok(boardEl.innerHTML.includes('Waiting on t-102'));
+
+    harness.exports.setView('tiles');
+    assert.ok(boardEl.innerHTML.includes('tile-question question-unanswered'));
+    assert.ok(boardEl.innerHTML.includes('Waiting'));
+
+    // Archive renders archived question badge & answer
+    await harness.exports.loadArchive();
+    const tbodyHtml = harness.getEl('archive-tbody').innerHTML;
+    assert.ok(tbodyHtml.includes('badge-question-archive'));
+    assert.ok(tbodyHtml.includes('Use HttpOnly cookies'));
+    assert.ok(tbodyHtml.includes('for t-101'));
   });
 });

@@ -18,7 +18,7 @@ import {
   writeServerInfo,
 } from './registry.js';
 import { BoardStorage } from './storage.js';
-import { Priority } from './types.js';
+import { CardType, Priority } from './types.js';
 
 declare const __CORK_UI_HTML__: string | undefined;
 
@@ -522,6 +522,7 @@ export async function startServer(
         }
         const task = ctx.storage.addTask({
           title: body.title,
+          type: body.type === 'question' ? 'question' : 'task',
           category:
             typeof body.categoryId === 'string'
               ? body.categoryId
@@ -532,6 +533,8 @@ export async function startServer(
             ? body.priority
             : 'normal') as Priority,
           description: typeof body.description === 'string' ? body.description : '',
+          answer: typeof body.answer === 'string' ? body.answer : undefined,
+          relatedTaskId: typeof body.relatedTaskId === 'string' ? body.relatedTaskId : undefined,
           createdBy: body.createdBy === 'agent' ? 'agent' : 'human',
           done: typeof body.done === 'boolean' ? body.done : false,
         });
@@ -586,6 +589,15 @@ export async function startServer(
                 : undefined,
               category: typeof body.categoryId === 'string' ? body.categoryId : undefined,
               done: typeof body.done === 'boolean' ? body.done : undefined,
+              type:
+                body.type === 'question' || body.type === 'task'
+                  ? (body.type as CardType)
+                  : undefined,
+              answer: typeof body.answer === 'string' ? body.answer : undefined,
+              relatedTaskId:
+                typeof body.relatedTaskId === 'string' || body.relatedTaskId === null
+                  ? body.relatedTaskId
+                  : undefined,
               targetIndex: typeof body.targetIndex === 'number' ? body.targetIndex : undefined,
               beforeTaskId:
                 typeof body.beforeTaskId === 'string' || body.beforeTaskId === null

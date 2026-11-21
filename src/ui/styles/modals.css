@@ -53,6 +53,9 @@
   padding: 3px;
   border-radius: var(--radius-sm);
 }
+.seg-group.seg-group-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
 .seg-btn {
   border: none;
   background: transparent;
@@ -69,6 +72,53 @@
 .seg-btn.active-low { background: var(--low-bg); color: var(--low); }
 .seg-btn.active-normal { background: var(--normal-bg); color: var(--normal); }
 .seg-btn.active-high { background: var(--high-bg); color: var(--high); }
+.seg-btn.active-type-task { background: var(--accent-soft); color: var(--accent); }
+.seg-btn.active-type-question { background: var(--amber-bg); color: var(--amber); }
+
+.blocked-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.blocked-banner-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+.blocked-banner-row.is-waiting {
+  background: var(--amber-bg);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  color: var(--amber);
+}
+.blocked-banner-row.is-answered {
+  background: var(--low-bg);
+  border: 1px solid rgba(5, 150, 105, 0.3);
+  color: var(--low);
+}
+.blocked-banner-label {
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.blocked-banner-link {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+  text-align: left;
+  padding: 0;
+}
+.answer-hint {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
 
 .modal-meta {
   display: flex;

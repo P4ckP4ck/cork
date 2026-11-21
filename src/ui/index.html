@@ -92,6 +92,15 @@
             <button type="button" class="pill-btn" data-actor="human" onclick="setActorFilter('human')">Human</button>
             <button type="button" class="pill-btn" data-actor="agent" onclick="setActorFilter('agent')">Agent</button>
           </div>
+
+          <button type="button" class="toggle-pill" id="filter-questions-btn" title="Show only question cards" onclick="toggleQuestionsFilter()">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M6.3 6.2a1.8 1.8 0 0 1 3.4.7c0 1.1-1.7 1.3-1.7 2.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              <circle cx="8" cy="11.8" r="0.85" fill="currentColor"/>
+            </svg>
+            <span id="filter-questions-label">Questions</span>
+          </button>
         </div>
 
         <div class="toolbar-right">
@@ -128,7 +137,7 @@
         <aside class="detail-pane" id="detail-pane" aria-label="Task details">
           <div class="detail-pane-head">
             <div class="detail-pane-head-left">
-              <h2>Task details</h2>
+              <h2 id="dp-heading">Task details</h2>
               <button type="button" class="id-chip" id="dp-id-chip" title="Copy task ID" onclick="copyTaskId(selectedTaskId)"></button>
             </div>
             <div style="display:flex; align-items:center; gap:4px;">
@@ -140,11 +149,25 @@
               <button type="button" class="btn btn-icon" title="Close (Esc)" onclick="closeDetailPane()">×</button>
             </div>
           </div>
+          <div class="blocked-banner" id="dp-blocked-banner" style="display:none;"></div>
           <div class="field">
-            <label for="dp-title">Title</label>
+            <label id="dp-title-label" for="dp-title">Title</label>
             <textarea id="dp-title" rows="2" class="title-textarea" placeholder="What needs to be done?"
                       onkeydown="onTitleTextareaKeydown(event)"
                       oninput="onTitleTextareaInput(this, true)"></textarea>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label>Card type</label>
+              <div class="seg-group seg-group-2" id="dp-type-group">
+                <button type="button" class="seg-btn active-type-task" data-dp-type="task" onclick="setDetailPaneType('task')">Task</button>
+                <button type="button" class="seg-btn" data-dp-type="question" onclick="setDetailPaneType('question')">Question</button>
+              </div>
+            </div>
+            <div class="field" id="dp-related-field" style="display:none;">
+              <label for="dp-related-task">Blocks task</label>
+              <select id="dp-related-task" onchange="markDetailPaneDirty()"></select>
+            </div>
           </div>
           <div class="row-2">
             <div class="field">
@@ -160,9 +183,14 @@
               </div>
             </div>
           </div>
-          <div class="field" style="flex:1; min-height:110px;">
-            <label for="dp-desc">Description / Agent context</label>
-            <textarea id="dp-desc" rows="7" style="flex:1; resize:vertical;" placeholder="File paths, reproduction steps, acceptance criteria..." oninput="markDetailPaneDirty()"></textarea>
+          <div class="field" id="dp-answer-field" style="display:none;">
+            <label for="dp-answer">Your answer</label>
+            <textarea id="dp-answer" rows="4" style="resize:vertical;" placeholder="Write your clarification or decision for the agent..." oninput="markDetailPaneDirty()"></textarea>
+            <div class="answer-hint">Saving keeps the question open so the agent can read your answer and continue.</div>
+          </div>
+          <div class="field" style="flex:1; min-height:90px;">
+            <label id="dp-desc-label" for="dp-desc">Description / Agent context</label>
+            <textarea id="dp-desc" rows="6" style="flex:1; resize:vertical;" placeholder="File paths, reproduction steps, acceptance criteria..." oninput="markDetailPaneDirty()"></textarea>
           </div>
           <div class="modal-meta" id="dp-meta"></div>
           <div class="detail-pane-actions">
@@ -170,7 +198,7 @@
               <button type="button" class="btn btn-danger" id="dp-delete-btn" title="Permanently delete task (does not archive)" onclick="handleDetailPaneDelete()">Delete</button>
               <button type="button" class="btn" id="dp-complete-btn" title="Mark done &amp; move to Archive" onclick="completeFromDetailPane()">Complete</button>
             </div>
-            <button type="button" class="btn btn-primary" onclick="saveDetailPane()">Save <kbd style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.28);color:#fff;">Ctrl+↵</kbd></button>
+            <button type="button" class="btn btn-primary" id="dp-save-btn" onclick="saveDetailPane()"><span id="dp-save-label">Save</span> <kbd style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.28);color:#fff;">Ctrl+↵</kbd></button>
           </div>
         </aside>
       </div>
@@ -212,11 +240,25 @@
         <button type="button" class="btn btn-icon" title="Close (Esc)" onclick="closeModal()">×</button>
       </div>
       <input type="hidden" id="edit-id" />
+      <div class="blocked-banner" id="modal-blocked-banner" style="display:none;"></div>
       <div class="field">
-        <label for="edit-title">Title</label>
+        <label id="edit-title-label" for="edit-title">Title</label>
         <textarea id="edit-title" rows="2" class="title-textarea" placeholder="What needs to be done?"
                   onkeydown="onTitleTextareaKeydown(event)"
                   oninput="onTitleTextareaInput(this, false)"></textarea>
+      </div>
+      <div class="row-2">
+        <div class="field">
+          <label>Card type</label>
+          <div class="seg-group seg-group-2" id="modal-type-group">
+            <button type="button" class="seg-btn active-type-task" data-type="task" onclick="setModalType('task')">Task</button>
+            <button type="button" class="seg-btn" data-type="question" onclick="setModalType('question')">Question</button>
+          </div>
+        </div>
+        <div class="field" id="edit-related-field" style="display:none;">
+          <label for="edit-related-task">Blocks task</label>
+          <select id="edit-related-task"></select>
+        </div>
       </div>
       <div class="row-2">
         <div class="field">
@@ -232,8 +274,13 @@
           </div>
         </div>
       </div>
+      <div class="field" id="edit-answer-field" style="display:none;">
+        <label for="edit-answer">Your answer</label>
+        <textarea id="edit-answer" rows="4" placeholder="Write your clarification or decision for the agent..."></textarea>
+        <div class="answer-hint">Saving keeps the card open in Questions until the agent reads it and resolves it.</div>
+      </div>
       <div class="field">
-        <label for="edit-desc">Description / Agent context</label>
+        <label id="edit-desc-label" for="edit-desc">Description / Agent context</label>
         <textarea id="edit-desc" rows="4" placeholder="File paths, reproduction steps, acceptance criteria..."></textarea>
       </div>
       <div class="modal-meta" id="modal-meta" style="display:none;"></div>
@@ -244,7 +291,7 @@
         </div>
         <div class="modal-actions-group">
           <button type="button" class="btn" onclick="closeModal()">Cancel <kbd>Esc</kbd></button>
-          <button type="button" class="btn btn-primary" onclick="saveTaskModal()">Save <kbd style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.28);color:#fff;">Ctrl+↵</kbd></button>
+          <button type="button" class="btn btn-primary" id="modal-save-btn" onclick="saveTaskModal()"><span id="modal-save-label">Save</span> <kbd style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.28);color:#fff;">Ctrl+↵</kbd></button>
         </div>
       </div>
     </div>

@@ -32,6 +32,7 @@ Bird's-eye grid view with priority accents, description/agent indicators, and a 
 - **Three switchable views (`Board` · `List` · `Tiles`):** Press `V` or use the toolbar toggle. Fluid columns automatically fill available space and switch to a responsive card grid when wide; columns can be collapsed or reordered via drag-and-drop.
 - **Single shared server & project switcher:** Running `cork` in additional repositories automatically registers them in `~/.cork/projects.json`, reuses the active local server, and opens the board in the collapsible **Projects** sidebar (`[`). Pass `--standalone` or `--port <n>` when you want an isolated instance.
 - **One-click Agent Setup:** Inject or update tailored `cork` workflow instructions into `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, or a custom markdown file directly from the UI (**Agent setup** button) or via `cork init-agent`.
+- **Agent Questions & Clarifications:** Coding agents can post question cards in the **Questions** column (`cork ask ... --for <taskId> --by agent`) when a task needs human clarification, hold off on blocked tasks while continuing unblocked work, and resume once you reply in the UI or via `cork answer`.
 - **Live SSE sync & Light/Dark themes:** Edits made by coding agents via the CLI or `.cork/backlog.jsonc` appear instantly in the browser.
 
 ---
@@ -74,7 +75,7 @@ npm link
    cd your-project
    cork
    ```
-   Fresh boards initialize `.cork/backlog.jsonc` with two clean default buckets (**Backlog** and **Bugs**), register the project in `~/.cork/projects.json`, and open the UI in your browser.
+   Fresh boards initialize `.cork/backlog.jsonc` with three default buckets (**Backlog**, **Bugs**, and **Questions**), register the project in `~/.cork/projects.json`, and open the UI in your browser.
 
 2. Add agent instructions so AI coding assistants automatically discover and update the board:
    - Click **Agent setup** in the web UI header, **or**
@@ -87,14 +88,17 @@ npm link
 ```text
 cork [serve] [--port <n>] [--no-open] [--standalone]
                                    Start board UI (reuses shared server unless --port or --standalone)
-cork list [--json] [--open] [-c <category>] [-p <low|normal|high>]
-                                   List active tasks
-cork add "<title>" [-c <category>] [-p low|normal|high] [-d "<details>"] [--by agent]
+cork list [--json] [--open] [-c <category>] [-p <low|normal|high>] [--type task|question] [--unanswered] [--answered]
+                                   List active tasks and questions
+cork add "<title>" [-c <category>] [-p low|normal|high] [-d "<details>"] [--type task|question] [--for <id>] [--by agent]
                                    Add a new task
-cork update <id> [--title ...] [--prio ...] [--cat ...] [--desc ...]
-                                   Update an existing task
+cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p low|normal|high] [-c <category>] [--by agent]
+                                   Create a question card for human clarification
+cork answer <id> "<answer>"        Record a human answer on a question card
+cork update <id> [--title ...] [--prio ...] [--cat ...] [--desc ...] [--type ...] [--for ...] [--answer ...]
+                                   Update an existing task or question
 cork done <id> [--keep] [--by agent]
-                                   Mark a task done and archive automatically (--keep stays in backlog)
+                                   Mark a task or resolved question done and archive automatically
 cork archive                       Move all done tasks to .cork/archive.json
 cork reopen <id>                   Restore task back to active backlog
 cork rm <id>                       Delete task from backlog or archive

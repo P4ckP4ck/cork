@@ -29,6 +29,7 @@ function renderSidebar() {
               <div class="project-item-path">${esc(p.path)}</div>
             </div>
             <div class="project-item-right">
+              ${p.exists && p.unansweredQuestionCount > 0 ? `<span class="project-question-badge" title="${p.unansweredQuestionCount} unanswered question(s)">?${p.unansweredQuestionCount}</span>` : ''}
               <span class="project-count-badge" title="${p.exists ? 'Open tasks' : 'Directory missing'}">${esc(countLabel)}</span>
               ${canRemove ? '<button type="button" class="project-remove-btn" title="Unregister project">×</button>' : ''}
             </div>
@@ -55,18 +56,50 @@ function renderSidebar() {
 function getFilteredTasks(catId, search) {
   return state.board.tasks.filter((t) => {
     if (t.categoryId !== catId) return false;
+    if (filters.questionsOnly && !isQuestion(t)) return false;
     if (filters.prio !== 'all' && t.priority !== filters.prio) return false;
     if (filters.actor !== 'all' && t.createdBy !== filters.actor) return false;
     if (
       search &&
       !t.title.toLowerCase().includes(search) &&
       !t.description.toLowerCase().includes(search) &&
+      !(t.answer || '').toLowerCase().includes(search) &&
+      !(t.relatedTaskId || '').toLowerCase().includes(search) &&
       !t.id.toLowerCase().includes(search)
     ) {
       return false;
     }
     return true;
   });
+}
+
+function renderCardRelationChipsHtml(t, links) {
+  if (isQuestion(t)) {
+    const answered = isQuestionAnswered(t);
+    const statusBadge = `<span class="badge ${answered ? 'badge-answered' : 'badge-unanswered'}">${answered ? 'Answered' : 'Needs answer'}</span>`;
+    const relChip = t.relatedTaskId
+      ? `<button type="button" class="related-task-chip" title="Open linked task ${esc(t.relatedTaskId)}" onclick="event.stopPropagation(); openLinkedCard('${esc(t.relatedTaskId)}')">${answered ? 'For' : 'Blocks'} ${esc(t.relatedTaskId)}</button>`
+      : '';
+    return statusBadge + relChip;
+  }
+
+  const blockingQs = links.blockingByTaskId.get(t.id) || [];
+  if (blockingQs.length > 0) {
+    const firstQ = blockingQs[0];
+    const label =
+      blockingQs.length === 1
+        ? `Waiting on ${firstQ.id}`
+        : `Waiting on ${blockingQs.length} questions`;
+    return `<button type="button" class="blocked-chip" title="Waiting for clarification on ${esc(firstQ.id)}" onclick="event.stopPropagation(); openLinkedCard('${esc(firstQ.id)}')">${esc(label)}</button>`;
+  }
+
+  const answeredQs = links.answeredByTaskId.get(t.id) || [];
+  if (answeredQs.length > 0) {
+    const firstQ = answeredQs[0];
+    return `<button type="button" class="answer-ready-chip" title="Question ${esc(firstQ.id)} answered — ready for agent" onclick="event.stopPropagation(); openLinkedCard('${esc(firstQ.id)}')">Answer ready</button>`;
+  }
+
+  return '';
 }
 
 function renderCategoryTitleHtml(cat) {
@@ -78,10 +111,15 @@ function renderCategoryTitleHtml(cat) {
 }
 
 function renderQuickComposerHtml(catId, showTrigger) {
+  const cat = state.board.categories.find((c) => c.id === catId);
+  const isQCat = isQuestionsCategory(cat);
   const composerOpen = activeComposer && activeComposer.categoryId === catId;
   if (composerOpen) {
+    const placeholder = isQCat
+      ? 'Ask a question... (!high / !low)'
+      : 'Task title... (!high / !low)';
     return `<div class="quick-composer">
-              <input type="text" id="quick-add-input" placeholder="Task title... (!high / !low)"
+              <input type="text" id="quick-add-input" placeholder="${placeholder}"
                      value="${esc(activeComposer.draft || '')}"
                      oninput="onQuickAddInput(this.value)"
                      onkeydown="onQuickAddKeydown(event)" />
@@ -100,7 +138,7 @@ function renderQuickComposerHtml(catId, showTrigger) {
   }
   return showTrigger
     ? `<button class="quick-add-trigger" onclick="openComposer('${esc(catId)}')">
-         <span>+ Add task</span>
+         <span>${isQCat ? '+ Add question' : '+ Add task'}</span>
        </button>`
     : '';
 }
@@ -126,9 +164,10 @@ function renderAddCategoryInlineHtml(mode) {
           </div>`;
 }
 
-function renderSectionHeaderHtml(cat, taskCount, isCollapsed, headerClass) {
+function renderSectionHeaderHtml(cat, taskCount, isCollapsed, headerClass, unansweredInCat = 0) {
   const isConfirmingDel = pendingDeleteCategory && pendingDeleteCategory.id === cat.id;
   const isDraggable = editingCategoryId !== cat.id;
+  const countCls = unansweredInCat > 0 ? 'bucket-count has-unanswered' : 'bucket-count';
   return `
     <div class="${headerClass}"
          draggable="${isDraggable}"
@@ -143,7 +182,7 @@ function renderSectionHeaderHtml(cat, taskCount, isCollapsed, headerClass) {
         ${isCollapsed ? CHEVRON_RIGHT_SVG : CHEVRON_DOWN_SVG}
       </button>
       ${renderCategoryTitleHtml(cat)}
-      <span class="bucket-count">${taskCount}</span>
+      <span class="${countCls}">${taskCount}</span>
       <button type="button" class="list-group-add-btn" onclick="openComposer('${esc(cat.id)}')">+ Add</button>
       <button type="button" class="col-del-btn ${isConfirmingDel ? 'confirming' : ''}"
               title="Delete category"
@@ -152,10 +191,13 @@ function renderSectionHeaderHtml(cat, taskCount, isCollapsed, headerClass) {
 }
 
 function renderKanbanBoard(container, search) {
+  const links = getTaskQuestionLinks();
   const bucketsHtml = state.board.categories
     .map((cat) => {
       const tasks = getFilteredTasks(cat.id, search);
       const isCollapsed = collapsedCategories.has(cat.id);
+      const unansweredInCat = tasks.filter((t) => !t.done && isQuestionUnanswered(t)).length;
+      const countCls = unansweredInCat > 0 ? 'bucket-count has-unanswered' : 'bucket-count';
 
       if (isCollapsed) {
         return `
@@ -172,7 +214,7 @@ function renderKanbanBoard(container, search) {
                     onclick="event.stopPropagation(); toggleCollapseCategory('${esc(cat.id)}')">
               ${EXPAND_COL_SVG}
             </button>
-            <span class="bucket-count">${tasks.length}</span>
+            <span class="${countCls}">${tasks.length}</span>
             <div class="bucket-collapsed-title">${esc(cat.name)}</div>
             <span class="col-drag-handle" aria-hidden="true">${GRIP_ICON_SVG}</span>
           </div>`;
@@ -189,28 +231,57 @@ function renderKanbanBoard(container, search) {
             .map((t) => {
               const isLongTitle = t.title.length > 110;
               const isExpanded = isLongTitle && expandedTitleIds.has(t.id);
+              const qMode = isQuestion(t);
+              const answered = isQuestionAnswered(t);
+              const isBlocked = !qMode && (links.blockingByTaskId.get(t.id)?.length || 0) > 0;
+              const cardClasses = [
+                'card',
+                `prio-${esc(t.priority)}`,
+                t.done ? 'done' : '',
+                qMode ? 'card-question' : '',
+                qMode ? (answered ? 'question-answered' : 'question-unanswered') : '',
+                isBlocked ? 'card-blocked' : '',
+              ]
+                .filter(Boolean)
+                .join(' ');
+              const leadControlHtml = qMode
+                ? `<span class="question-status-icon ${answered ? 'answered' : 'unanswered'}"
+                         title="${answered ? 'Answered — ready for agent to act & archive' : 'Needs your answer'}"
+                         aria-label="${answered ? 'Answered question' : 'Unanswered question'}">
+                     ${answered ? CHECK_CIRCLE_SVG : QUESTION_ICON_SVG}
+                   </span>`
+                : `<input type="checkbox" class="card-check" aria-label="Complete & archive task"
+                          title="Complete & archive task"
+                          ${t.done ? 'checked' : ''}
+                          onclick="event.stopPropagation(); completeTask('${esc(t.id)}')" />`;
+              const relationChipsHtml = renderCardRelationChipsHtml(t, links);
+              const answerSectionHtml = qMode
+                ? answered
+                  ? `<div class="card-answer-preview"><span class="card-answer-label">Answer:</span> ${esc(t.answer)}</div>`
+                  : `<div class="card-answer-prompt">Click to answer...</div>`
+                : '';
+
               return `
-                <div class="card prio-${esc(t.priority)} ${t.done ? 'done' : ''}"
+                <div class="${cardClasses}"
                      data-task-id="${esc(t.id)}"
                      draggable="true"
                      ondragstart="onDragStart(event, '${esc(t.id)}')"
                      ondragend="onDragEnd(event)"
                      onclick="openEditModal('${esc(t.id)}')">
                   <div class="card-top">
-                    <input type="checkbox" class="card-check" aria-label="Complete & archive task"
-                           title="Complete & archive task"
-                           ${t.done ? 'checked' : ''}
-                           onclick="event.stopPropagation(); completeTask('${esc(t.id)}')" />
+                    ${leadControlHtml}
                     <div class="card-title-wrap">
                       <div class="card-title ${isLongTitle && !isExpanded ? 'clamped' : ''}">${esc(t.title)}</div>
                       ${isLongTitle ? `<button type="button" class="title-toggle-btn" onclick="event.stopPropagation(); toggleExpandTitle('${esc(t.id)}')">${isExpanded ? 'Show less' : 'Show more'}</button>` : ''}
                     </div>
                   </div>
                   ${t.description ? `<div class="card-desc">${esc(t.description)}</div>` : ''}
+                  ${answerSectionHtml}
                   <div class="card-meta">
                     <div class="card-meta-left">
                       <button type="button" class="id-chip" title="Copy task ID"
                               onclick="event.stopPropagation(); copyTaskId('${esc(t.id)}')">${esc(t.id)}</button>
+                      ${relationChipsHtml}
                       <button type="button" class="badge badge-btn badge-${esc(t.priority)}" title="Click to cycle priority"
                               onclick="event.stopPropagation(); cyclePriority('${esc(t.id)}')">${esc(t.priority)}</button>
                     </div>
@@ -222,7 +293,7 @@ function renderKanbanBoard(container, search) {
                 </div>`;
             })
             .join('')
-        : `<div class="empty-column">No tasks</div>`;
+        : `<div class="empty-column">${isQuestionsCategory(cat) ? 'No questions' : 'No tasks'}</div>`;
 
       return `
         <div class="bucket ${emptyBucketCls}" data-category-id="${esc(cat.id)}"
@@ -235,7 +306,7 @@ function renderKanbanBoard(container, search) {
                ondragend="onCategoryDragEnd(event)">
             <span class="col-drag-handle" title="Drag to reorder column" aria-hidden="true">${GRIP_ICON_SVG}</span>
             ${renderCategoryTitleHtml(cat)}
-            <span class="bucket-count">${tasks.length}</span>
+            <span class="${countCls}">${tasks.length}</span>
             <button type="button" class="col-collapse-btn" title="Collapse column"
                     onclick="toggleCollapseCategory('${esc(cat.id)}')">
               ${COLLAPSE_COL_SVG}
@@ -261,43 +332,77 @@ function renderKanbanBoard(container, search) {
 }
 
 function renderListView(container, search) {
+  const links = getTaskQuestionLinks();
   const groupsHtml = state.board.categories
     .map((cat) => {
       const tasks = getFilteredTasks(cat.id, search);
       const isCollapsed = collapsedCategories.has(cat.id);
+      const unansweredInCat = tasks.filter((t) => !t.done && isQuestionUnanswered(t)).length;
       const composerHtml = renderQuickComposerHtml(cat.id, false);
 
       const rowsHtml =
         tasks.length > 0
           ? tasks
-              .map(
-                (t) => `
-              <div class="list-row prio-${esc(t.priority)} ${t.done ? 'done' : ''} ${selectedTaskId === t.id ? 'selected' : ''}"
+              .map((t) => {
+                const qMode = isQuestion(t);
+                const answered = isQuestionAnswered(t);
+                const isBlocked = !qMode && (links.blockingByTaskId.get(t.id)?.length || 0) > 0;
+                const rowClasses = [
+                  'list-row',
+                  `prio-${esc(t.priority)}`,
+                  t.done ? 'done' : '',
+                  selectedTaskId === t.id ? 'selected' : '',
+                  qMode ? 'list-row-question' : '',
+                  qMode ? (answered ? 'question-answered' : 'question-unanswered') : '',
+                  isBlocked ? 'card-blocked' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+                const leadControlHtml = qMode
+                  ? `<span class="question-status-icon ${answered ? 'answered' : 'unanswered'}"
+                           title="${answered ? 'Answered question' : 'Needs your answer'}">
+                       ${answered ? CHECK_CIRCLE_SVG : QUESTION_ICON_SVG}
+                     </span>`
+                  : `<input type="checkbox" class="card-check" aria-label="Complete & archive task"
+                            title="Complete & archive task"
+                            ${t.done ? 'checked' : ''}
+                            onclick="event.stopPropagation(); completeTask('${esc(t.id)}')" />`;
+                const subtitleHtml = qMode
+                  ? answered
+                    ? `<span class="list-row-desc list-row-answer">Answer: ${esc(t.answer)}</span>`
+                    : t.description
+                      ? `<span class="list-row-desc">${esc(t.description)}</span>`
+                      : `<span class="list-row-desc list-row-prompt">Needs answer</span>`
+                  : t.description
+                    ? `<span class="list-row-desc">${esc(t.description)}</span>`
+                    : '';
+                const relationChipsHtml = renderCardRelationChipsHtml(t, links);
+
+                return `
+              <div class="${rowClasses}"
                    data-task-id="${esc(t.id)}"
                    draggable="true"
                    ondragstart="onDragStart(event, '${esc(t.id)}')"
                    ondragend="onDragEnd(event)"
                    onclick="onListRowClick('${esc(t.id)}')">
-                <input type="checkbox" class="card-check" aria-label="Complete & archive task"
-                       title="Complete & archive task"
-                       ${t.done ? 'checked' : ''}
-                       onclick="event.stopPropagation(); completeTask('${esc(t.id)}')" />
+                ${leadControlHtml}
                 <button type="button" class="id-chip" title="Copy task ID"
                         onclick="event.stopPropagation(); copyTaskId('${esc(t.id)}')">${esc(t.id)}</button>
                 <div class="list-row-content">
                   <span class="list-row-title" title="${esc(t.title)}">${esc(t.title)}</span>
-                  ${t.description ? `<span class="list-row-desc">${esc(t.description)}</span>` : ''}
+                  ${subtitleHtml}
                 </div>
                 <div class="list-row-meta">
+                  ${relationChipsHtml}
                   <button type="button" class="badge badge-btn badge-${esc(t.priority)}" title="Click to cycle priority"
                           onclick="event.stopPropagation(); cyclePriority('${esc(t.id)}')">${esc(t.priority)}</button>
                   <span class="actor-chip ${t.createdBy === 'agent' ? 'agent' : ''}">${esc(t.createdBy)}</span>
                   <span class="actor-meta">${esc(formatRelativeTime(t.updatedAt))}</span>
                 </div>
-              </div>`
-              )
+              </div>`;
+              })
               .join('')
-          : `<div class="list-empty">No tasks</div>`;
+          : `<div class="list-empty">${isQuestionsCategory(cat) ? 'No questions' : 'No tasks'}</div>`;
 
       const bodyHtml = isCollapsed
         ? ''
@@ -314,7 +419,7 @@ function renderListView(container, search) {
              ondragover="onCategoryDragOver(event, '${esc(cat.id)}')"
              ondragleave="onCategoryDragLeave(event)"
              ondrop="onCategoryDrop(event, '${esc(cat.id)}')">
-          ${renderSectionHeaderHtml(cat, tasks.length, isCollapsed, 'list-group-header')}
+          ${renderSectionHeaderHtml(cat, tasks.length, isCollapsed, 'list-group-header', unansweredInCat)}
           ${bodyHtml}
         </div>`;
     })
@@ -324,18 +429,48 @@ function renderListView(container, search) {
 }
 
 function renderTilesView(container, search) {
+  const links = getTaskQuestionLinks();
   const sectionsHtml = state.board.categories
     .map((cat) => {
       const tasks = getFilteredTasks(cat.id, search);
       const isCollapsed = collapsedCategories.has(cat.id);
+      const unansweredInCat = tasks.filter((t) => !t.done && isQuestionUnanswered(t)).length;
       const composerHtml = renderQuickComposerHtml(cat.id, false);
 
       const tilesHtml =
         tasks.length > 0
           ? tasks
-              .map(
-                (t) => `
-              <div class="tile prio-${esc(t.priority)} ${t.done ? 'done' : ''}"
+              .map((t) => {
+                const qMode = isQuestion(t);
+                const answered = isQuestionAnswered(t);
+                const isBlocked = !qMode && (links.blockingByTaskId.get(t.id)?.length || 0) > 0;
+                const tileClasses = [
+                  'tile',
+                  `prio-${esc(t.priority)}`,
+                  t.done ? 'done' : '',
+                  qMode ? 'tile-question' : '',
+                  qMode ? (answered ? 'question-answered' : 'question-unanswered') : '',
+                  isBlocked ? 'card-blocked' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+                const leadControlHtml = qMode
+                  ? `<span class="question-status-icon ${answered ? 'answered' : 'unanswered'}"
+                           title="${answered ? 'Answered question' : 'Needs your answer'}">
+                       ${answered ? CHECK_CIRCLE_SVG : QUESTION_ICON_SVG}
+                     </span>`
+                  : `<input type="checkbox" class="card-check" aria-label="Complete & archive task"
+                            title="Complete & archive task"
+                            ${t.done ? 'checked' : ''}
+                            onclick="event.stopPropagation(); completeTask('${esc(t.id)}')" />`;
+                const statusBadgeHtml = qMode
+                  ? `<span class="tile-q-badge ${answered ? 'answered' : 'unanswered'}">${answered ? 'Answered' : 'Needs answer'}</span>`
+                  : isBlocked
+                    ? `<span class="tile-blocked-badge" title="Waiting for answer">Waiting</span>`
+                    : '';
+
+                return `
+              <div class="${tileClasses}"
                    data-task-id="${esc(t.id)}"
                    tabindex="0"
                    draggable="true"
@@ -348,22 +483,20 @@ function renderTilesView(container, search) {
                    onclick="hideTilePopover(true); openEditModal('${esc(t.id)}')">
                 <div class="tile-top">
                   <div class="tile-top-left">
-                    <input type="checkbox" class="card-check" aria-label="Complete & archive task"
-                           title="Complete & archive task"
-                           ${t.done ? 'checked' : ''}
-                           onclick="event.stopPropagation(); completeTask('${esc(t.id)}')" />
+                    ${leadControlHtml}
                     <span class="tile-id">${esc(t.id)}</span>
                   </div>
                   <span class="tile-icons">
+                    ${statusBadgeHtml}
                     ${t.createdBy === 'agent' ? `<span class="tile-agent-badge" title="Created by agent">${AGENT_ICON_SVG}</span>` : ''}
                     ${t.description ? `<span title="Has description">${DESC_ICON_SVG}</span>` : ''}
                   </span>
                 </div>
                 <div class="tile-title">${esc(t.title)}</div>
-              </div>`
-              )
+              </div>`;
+              })
               .join('')
-          : `<div class="tile-empty">No tasks</div>`;
+          : `<div class="tile-empty">${isQuestionsCategory(cat) ? 'No questions' : 'No tasks'}</div>`;
 
       const bodyHtml = isCollapsed
         ? ''
@@ -380,7 +513,7 @@ function renderTilesView(container, search) {
              ondragover="onCategoryDragOver(event, '${esc(cat.id)}')"
              ondragleave="onCategoryDragLeave(event)"
              ondrop="onCategoryDrop(event, '${esc(cat.id)}')">
-          ${renderSectionHeaderHtml(cat, tasks.length, isCollapsed, 'tile-section-header')}
+          ${renderSectionHeaderHtml(cat, tasks.length, isCollapsed, 'tile-section-header', unansweredInCat)}
           ${bodyHtml}
         </div>`;
     })
@@ -402,10 +535,28 @@ function renderBoard() {
   }
 
   const container = document.getElementById('board-view');
-  const search = document.getElementById('filter-search').value.trim().toLowerCase();
+  const searchEl = document.getElementById('filter-search');
+  const search = (searchEl && searchEl.value ? searchEl.value : '').trim().toLowerCase();
 
   const openCount = state.board.tasks.filter((t) => !t.done).length;
-  document.getElementById('board-open-count').textContent = String(openCount);
+  const openCountEl = document.getElementById('board-open-count');
+  if (openCountEl) openCountEl.textContent = String(openCount);
+
+  const unansweredCount = getUnansweredQuestionsCount();
+  const qBtn = document.getElementById('filter-questions-btn');
+  const qLabel = document.getElementById('filter-questions-label');
+  if (qBtn) {
+    qBtn.classList.toggle('active', Boolean(filters.questionsOnly));
+    qBtn.classList.toggle('has-unanswered', unansweredCount > 0);
+    qBtn.title =
+      unansweredCount > 0
+        ? `${unansweredCount} question(s) waiting for your answer`
+        : 'Show only question cards';
+  }
+  if (qLabel) {
+    qLabel.textContent =
+      unansweredCount > 0 ? `${unansweredCount} needs answer` : 'Questions';
+  }
 
   container.className = `view-${activeView}`;
   if (activeView === 'list') {
@@ -418,9 +569,9 @@ function renderBoard() {
 
   if (composerFocusState && activeComposer) {
     const input = document.getElementById('quick-add-input');
-    if (input && composerFocusState.focused) {
+    if (input && composerFocusState.focused && typeof input.focus === 'function') {
       input.focus();
-      if (typeof composerFocusState.start === 'number') {
+      if (typeof composerFocusState.start === 'number' && typeof input.setSelectionRange === 'function') {
         input.setSelectionRange(composerFocusState.start, composerFocusState.end);
       }
     }
@@ -453,12 +604,15 @@ function renderBoard() {
 
 function renderArchive() {
   const tbody = document.getElementById('archive-tbody');
-  const q = document.getElementById('archive-search').value.trim().toLowerCase();
+  const searchEl = document.getElementById('archive-search');
+  const q = (searchEl && searchEl.value ? searchEl.value : '').trim().toLowerCase();
   const filtered = state.archive.filter(
     (t) =>
       !q ||
       (t.title || '').toLowerCase().includes(q) ||
       (t.description || '').toLowerCase().includes(q) ||
+      (t.answer || '').toLowerCase().includes(q) ||
+      (t.relatedTaskId || '').toLowerCase().includes(q) ||
       (t.categoryName || '').toLowerCase().includes(q) ||
       (t.id || '').toLowerCase().includes(q)
   );
@@ -475,14 +629,20 @@ function renderArchive() {
   tbody.innerHTML = filtered
     .map((t) => {
       const isConfirming = pendingDeleteArchive && pendingDeleteArchive.id === t.id;
+      const isQ = t.type === 'question';
       return `
       <tr>
         <td>
           <button type="button" class="id-chip" title="Copy task ID" onclick="copyTaskId('${esc(t.id)}')">${esc(t.id)}</button>
         </td>
         <td class="archive-title-cell">
-          <strong>${esc(t.title)}</strong>
+          <div class="archive-title-row-inline">
+            ${isQ ? '<span class="badge badge-question-archive">Question</span>' : ''}
+            <strong>${esc(t.title)}</strong>
+            ${isQ && t.relatedTaskId ? `<span class="archive-rel-tag">for ${esc(t.relatedTaskId)}</span>` : ''}
+          </div>
           ${t.description ? `<div class="archive-desc">${esc(t.description)}</div>` : ''}
+          ${isQ && t.answer ? `<div class="archive-answer"><strong>Answer:</strong> ${esc(t.answer)}</div>` : ''}
         </td>
         <td>${esc(t.categoryName)}</td>
         <td><span class="badge badge-${esc(t.priority)}">${esc(t.priority)}</span></td>
@@ -505,12 +665,35 @@ function renderArchive() {
 function renderTilePopoverContent(task) {
   const pop = document.getElementById('tile-popover');
   const cat = state.board.categories.find((c) => c.id === task.categoryId);
-  pop.className = `tile-popover open prio-${esc(task.priority)}`;
+  const links = getTaskQuestionLinks();
+  const qMode = isQuestion(task);
+  const answered = isQuestionAnswered(task);
+  const classes = [
+    'tile-popover',
+    'open',
+    `prio-${esc(task.priority)}`,
+    qMode ? 'card-question' : '',
+    qMode ? (answered ? 'question-answered' : 'question-unanswered') : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  pop.className = classes;
   pop.setAttribute('aria-hidden', 'false');
+  const relationChipsHtml = renderCardRelationChipsHtml(task, links);
+  const answerBlock = qMode
+    ? answered
+      ? `<div class="tile-popover-answer"><strong>Answer:</strong> ${esc(task.answer)}</div>`
+      : `<div class="tile-popover-answer empty">No answer yet — click Answer to reply.</div>`
+    : '';
+  const completeLabel = qMode ? 'Resolve' : 'Complete';
+  const completeTitle = qMode ? 'Resolve & archive question' : 'Mark done & move to Archive';
+  const editLabel = qMode ? (answered ? 'Edit' : 'Answer') : 'Edit';
+
   pop.innerHTML = `
     <div class="tile-popover-head">
       <div class="tile-popover-badges">
         <button type="button" class="id-chip" title="Copy task ID" onclick="copyTaskId('${esc(task.id)}')">${esc(task.id)}</button>
+        ${relationChipsHtml}
         <button type="button" class="badge badge-btn badge-${esc(task.priority)}" title="Click to cycle priority" onclick="cyclePriority('${esc(task.id)}')">${esc(task.priority)}</button>
         ${cat ? `<span class="tile-popover-cat">${esc(cat.name)}</span>` : ''}
       </div>
@@ -520,11 +703,12 @@ function renderTilePopoverContent(task) {
       </span>
     </div>
     <div class="tile-popover-title ${task.done ? 'done' : ''}">${esc(task.title)}</div>
-    <div class="tile-popover-desc ${task.description ? '' : 'empty'}">${task.description ? esc(task.description) : 'No description'}</div>
+    <div class="tile-popover-desc ${task.description ? '' : 'empty'}">${task.description ? esc(task.description) : (qMode ? 'No extra context' : 'No description')}</div>
+    ${answerBlock}
     <div class="tile-popover-footer">
       <div class="tile-popover-actions">
-        <button type="button" class="btn" title="Mark done & move to Archive" onclick="hideTilePopover(true); completeTask('${esc(task.id)}')">Complete</button>
-        <button type="button" class="btn btn-primary" onclick="hideTilePopover(true); openEditModal('${esc(task.id)}')">Edit</button>
+        <button type="button" class="btn" title="${completeTitle}" onclick="hideTilePopover(true); completeTask('${esc(task.id)}')">${completeLabel}</button>
+        <button type="button" class="btn btn-primary" onclick="hideTilePopover(true); openEditModal('${esc(task.id)}')">${editLabel}</button>
       </div>
     </div>
   `;

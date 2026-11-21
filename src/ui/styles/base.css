@@ -405,6 +405,18 @@ header {
   flex-shrink: 0;
 }
 
+.project-question-badge {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--amber);
+  background: var(--amber-bg);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  padding: 0 5px;
+  border-radius: 999px;
+  min-width: 20px;
+  text-align: center;
+}
+
 .project-count-badge {
   font-size: 11px;
   font-weight: 600;
@@ -416,7 +428,19 @@ header {
   min-width: 22px;
   text-align: center;
 }
-.project-item.active .project-count-badge {
+.project-item.active .project-question-badge {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--amber);
+  background: var(--amber-bg);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  padding: 0 5px;
+  border-radius: 999px;
+  min-width: 20px;
+  text-align: center;
+}
+
+.project-count-badge {
   background: var(--surface);
   color: var(--accent);
   border-color: rgba(94, 106, 210, 0.35);
@@ -632,6 +656,21 @@ header {
   color: var(--accent);
   font-weight: 600;
 }
+.toggle-pill.has-unanswered {
+  border-color: rgba(217, 119, 6, 0.45);
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-weight: 600;
+}
+.toggle-pill.has-unanswered:hover {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+.toggle-pill.has-unanswered.active {
+  background: var(--amber);
+  border-color: var(--amber);
+  color: #fff;
+}
 
 /* Buttons & Inputs */
 input, select, textarea {
@@ -748,6 +787,9 @@ input:focus, select:focus, textarea:focus {
 .badge-high { background: var(--high-bg); color: var(--high); }
 .badge-normal { background: var(--normal-bg); color: var(--normal); }
 .badge-low { background: var(--low-bg); color: var(--low); }
+.badge-unanswered { background: var(--amber-bg); color: var(--amber); }
+.badge-answered { background: var(--low-bg); color: var(--low); }
+.badge-question-archive { background: var(--amber-bg); color: var(--amber); }
 
 .actor-meta {
   color: var(--muted);

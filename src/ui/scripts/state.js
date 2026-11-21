@@ -15,7 +15,7 @@ let projectSwitchSeq = 0;
 let pendingProjectPath = '';
 let sidebarOpen = false;
 let addingProject = false;
-let filters = { prio: 'all', actor: 'all' };
+let filters = { prio: 'all', actor: 'all', questionsOnly: false };
 let activeTab = 'board';
 let activeView = 'board';
 let collapsedCategories = new Set();
@@ -29,8 +29,10 @@ let pendingDeleteArchive = null; // { id, timer }
 let pendingModalDeleteTimer = null;
 let pendingDetailDeleteTimer = null;
 let modalPriority = 'normal';
+let modalType = 'task';
 let selectedTaskId = null;
 let detailPanePriority = 'normal';
+let detailPaneType = 'task';
 let detailPaneDirty = false;
 let hoveredTaskId = null;
 let popoverShowTimer = null;
@@ -69,9 +71,60 @@ const GRIP_ICON_SVG = `<svg width="10" height="14" viewBox="0 0 10 14" fill="cur
   <circle cx="3" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/>
   <circle cx="3" cy="11" r="1.15"/><circle cx="7" cy="11" r="1.15"/>
 </svg>`;
+const QUESTION_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M6.3 6.2a1.8 1.8 0 0 1 3.4.7c0 1.1-1.7 1.3-1.7 2.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+  <circle cx="8" cy="11.8" r="0.85" fill="currentColor"/>
+</svg>`;
+const CHECK_CIRCLE_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.5"/>
+  <path d="M5.4 8.2L7.2 10l3.5-3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>`;
 
 const dropIndicator = document.createElement('div');
 dropIndicator.className = 'drop-indicator';
+
+function isQuestion(t) {
+  return Boolean(t && t.type === 'question');
+}
+
+function isQuestionAnswered(t) {
+  return isQuestion(t) && Boolean((t.answer || '').trim());
+}
+
+function isQuestionUnanswered(t) {
+  return isQuestion(t) && !(t.answer || '').trim();
+}
+
+function isQuestionsCategory(cat) {
+  if (!cat) return false;
+  const id = String(cat.id || '').toLowerCase();
+  const name = String(cat.name || '').trim().toLowerCase();
+  return id === 'cat-questions' || name === 'questions';
+}
+
+function getTaskQuestionLinks() {
+  const blockingByTaskId = new Map();
+  const answeredByTaskId = new Map();
+  for (const item of state.board.tasks || []) {
+    if (item.done || !isQuestion(item) || !item.relatedTaskId) continue;
+    const targetId = item.relatedTaskId;
+    if (isQuestionAnswered(item)) {
+      const list = answeredByTaskId.get(targetId) || [];
+      list.push(item);
+      answeredByTaskId.set(targetId, list);
+    } else {
+      const list = blockingByTaskId.get(targetId) || [];
+      list.push(item);
+      blockingByTaskId.set(targetId, list);
+    }
+  }
+  return { blockingByTaskId, answeredByTaskId };
+}
+
+function getUnansweredQuestionsCount() {
+  return (state.board.tasks || []).filter((t) => !t.done && isQuestionUnanswered(t)).length;
+}
 
 function esc(str) {
   return String(str ?? '')

@@ -46,6 +46,26 @@ function setActorFilter(actor) {
   renderBoard();
 }
 
+function toggleQuestionsFilter() {
+  filters.questionsOnly = !filters.questionsOnly;
+  renderBoard();
+}
+
+function openLinkedCard(taskId) {
+  if (!taskId) return;
+  const task = (state.board.tasks || []).find((t) => t.id === taskId);
+  if (!task) {
+    showToast(`Card ${taskId} is archived or not on the active board`);
+    return;
+  }
+  hideTilePopover(true);
+  if (activeView === 'list' && window.innerWidth >= 1040) {
+    openDetailPane(task.id);
+  } else {
+    openEditModal(task.id);
+  }
+}
+
 /* Project Sidebar Actions */
 function onProjectItemClick(projectPath, exists) {
   if (!exists) {
@@ -218,18 +238,20 @@ async function submitQuickAdd() {
   if (!title) return;
 
   const categoryId = activeComposer.categoryId;
+  const cat = state.board.categories.find((c) => c.id === categoryId);
+  const type = isQuestionsCategory(cat) ? 'question' : 'task';
   activeComposer.draft = '';
   if (input) input.value = '';
 
   const created = await api(withProject('/api/tasks'), {
     method: 'POST',
-    body: JSON.stringify({ title, categoryId, priority, description: '' }),
+    body: JSON.stringify({ title, categoryId, priority, description: '', type }),
   });
 
   showToast(`Added ${created.id}`);
   await Promise.all([loadBoard(), loadProjects()]);
   const reopenedInput = document.getElementById('quick-add-input');
-  if (reopenedInput) reopenedInput.focus();
+  if (reopenedInput && typeof reopenedInput.focus === 'function') reopenedInput.focus();
 }
 
 function openModalFromComposer() {
@@ -238,9 +260,11 @@ function openModalFromComposer() {
   const rawTitle = input ? input.value : activeComposer.draft || '';
   const { title, priority } = extractInlinePriority(rawTitle, activeComposer.priority);
   const catId = activeComposer.categoryId;
+  const cat = state.board.categories.find((c) => c.id === catId);
+  const type = isQuestionsCategory(cat) ? 'question' : 'task';
   activeComposer = null;
   renderBoard();
-  openCreateModal(catId, { title, priority });
+  openCreateModal(catId, { title, priority, type });
 }
 
 /* Task Drag & Drop Reordering */
@@ -726,6 +750,111 @@ async function handleDeleteArchived(id) {
   renderArchive();
 }
 
+/* Shared Type, Linked-Task & Blocked Banner Helpers */
+function populateRelatedTaskSelect(selectId, selectedRelatedId, currentTaskId) {
+  const sel = document.getElementById(selectId);
+  if (!sel) return;
+  const taskOptions = (state.board.tasks || []).filter(
+    (t) => !isQuestion(t) && t.id !== currentTaskId
+  );
+  const optionsHtml = ['<option value="">(None — standalone question)</option>'];
+  let foundSelected = !selectedRelatedId;
+  for (const t of taskOptions) {
+    const isSel = t.id === selectedRelatedId;
+    if (isSel) foundSelected = true;
+    const shortTitle = t.title.length > 48 ? `${t.title.slice(0, 45)}...` : t.title;
+    optionsHtml.push(
+      `<option value="${esc(t.id)}" ${isSel ? 'selected' : ''}>${esc(t.id)} — ${esc(shortTitle)}</option>`
+    );
+  }
+  if (selectedRelatedId && !foundSelected) {
+    optionsHtml.push(
+      `<option value="${esc(selectedRelatedId)}" selected>${esc(selectedRelatedId)} (archived/missing)</option>`
+    );
+  }
+  sel.innerHTML = optionsHtml.join('');
+}
+
+function renderBlockedBanner(containerId, task) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!task || isQuestion(task)) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  const links = getTaskQuestionLinks();
+  const blockingQs = links.blockingByTaskId.get(task.id) || [];
+  const answeredQs = links.answeredByTaskId.get(task.id) || [];
+  if (blockingQs.length === 0 && answeredQs.length === 0) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  const itemsHtml = [
+    ...blockingQs.map(
+      (q) => `
+      <div class="blocked-banner-row is-waiting">
+        <span class="blocked-banner-label">Waiting for answer on</span>
+        <button type="button" class="blocked-banner-link" onclick="openLinkedCard('${esc(q.id)}')">${esc(q.id)}: ${esc(q.title)}</button>
+      </div>`
+    ),
+    ...answeredQs.map(
+      (q) => `
+      <div class="blocked-banner-row is-answered">
+        <span class="blocked-banner-label">Answer ready on</span>
+        <button type="button" class="blocked-banner-link" onclick="openLinkedCard('${esc(q.id)}')">${esc(q.id)}: ${esc(q.answer)}</button>
+      </div>`
+    ),
+  ].join('');
+  el.innerHTML = itemsHtml;
+  el.style.display = 'flex';
+}
+
+function syncCardTypeFieldsUi(cfg, type) {
+  const isQ = type === 'question';
+  document.querySelectorAll(`#${cfg.typeGroupId} .seg-btn`).forEach((btn) => {
+    const t = btn.dataset[cfg.typeDataAttr];
+    btn.className = 'seg-btn' + (t === type ? ` active-type-${t}` : '');
+  });
+
+  const relField = document.getElementById(cfg.relatedFieldId);
+  if (relField) relField.style.display = isQ ? 'flex' : 'none';
+  const ansField = document.getElementById(cfg.answerFieldId);
+  if (ansField) ansField.style.display = isQ ? 'flex' : 'none';
+
+  const titleLabel = document.getElementById(cfg.titleLabelId);
+  if (titleLabel) titleLabel.textContent = isQ ? 'Question' : 'Title';
+  const titleEl = document.getElementById(cfg.titleId);
+  if (titleEl) {
+    titleEl.placeholder = isQ ? 'What clarification do you need?' : 'What needs to be done?';
+  }
+
+  const descLabel = document.getElementById(cfg.descLabelId);
+  if (descLabel) {
+    descLabel.textContent = isQ ? 'Context / Options (optional)' : 'Description / Agent context';
+  }
+  const descEl = document.getElementById(cfg.descId);
+  if (descEl) {
+    descEl.placeholder = isQ
+      ? 'Relevant files, option A vs B, why this is blocked...'
+      : 'File paths, reproduction steps, acceptance criteria...';
+  }
+
+  const completeBtn = document.getElementById(cfg.completeBtnId);
+  if (completeBtn) {
+    completeBtn.textContent = isQ ? 'Resolve & archive' : 'Complete';
+    completeBtn.title = isQ
+      ? 'Mark resolved & move to Archive'
+      : 'Mark done & move to Archive';
+  }
+
+  const saveLabel = document.getElementById(cfg.saveLabelId);
+  if (saveLabel) {
+    saveLabel.textContent = isQ ? 'Save answer' : 'Save';
+  }
+}
+
 /* List Detail Side Pane */
 function onListRowClick(taskId) {
   if (window.innerWidth >= 1040) {
@@ -733,6 +862,30 @@ function onListRowClick(taskId) {
   } else {
     openEditModal(taskId);
   }
+}
+
+function setDetailPaneType(type, markDirty = true) {
+  detailPaneType = type === 'question' ? 'question' : 'task';
+  syncCardTypeFieldsUi(
+    {
+      typeGroupId: 'dp-type-group',
+      typeDataAttr: 'dpType',
+      relatedFieldId: 'dp-related-field',
+      answerFieldId: 'dp-answer-field',
+      titleLabelId: 'dp-title-label',
+      titleId: 'dp-title',
+      descLabelId: 'dp-desc-label',
+      descId: 'dp-desc',
+      completeBtnId: 'dp-complete-btn',
+      saveLabelId: 'dp-save-label',
+    },
+    detailPaneType
+  );
+  const heading = document.getElementById('dp-heading');
+  if (heading) {
+    heading.textContent = detailPaneType === 'question' ? 'Question details' : 'Task details';
+  }
+  if (markDirty) markDetailPaneDirty();
 }
 
 function setDetailPanePriority(prio) {
@@ -765,6 +918,8 @@ function syncDetailPaneFromTask(task) {
   const titleEl = document.getElementById('dp-title');
   titleEl.value = task.title;
   document.getElementById('dp-desc').value = task.description || '';
+  const ansEl = document.getElementById('dp-answer');
+  if (ansEl) ansEl.value = task.answer || '';
 
   detailPanePriority = task.priority;
   document.querySelectorAll('#dp-prio-group .seg-btn').forEach((btn) => {
@@ -776,6 +931,10 @@ function syncDetailPaneFromTask(task) {
   sel.innerHTML = state.board.categories
     .map((c) => `<option value="${esc(c.id)}" ${c.id === task.categoryId ? 'selected' : ''}>${esc(c.name)}</option>`)
     .join('');
+
+  populateRelatedTaskSelect('dp-related-task', task.relatedTaskId || '', task.id);
+  renderBlockedBanner('dp-blocked-banner', task);
+  setDetailPaneType(isQuestion(task) ? 'question' : 'task', false);
 
   document.getElementById('dp-meta').innerHTML = `
     <span>Created by <span class="actor-chip ${task.createdBy === 'agent' ? 'agent' : ''}">${esc(task.createdBy)}</span></span>
@@ -813,14 +972,22 @@ function closeDetailPane() {
 async function saveDetailPane() {
   if (!selectedTaskId) return;
   const titleEl = document.getElementById('dp-title');
+  const ansEl = document.getElementById('dp-answer');
+  const relEl = document.getElementById('dp-related-task');
   const payload = {
     title: titleEl.value.trim(),
     categoryId: document.getElementById('dp-category').value,
     priority: detailPanePriority,
     description: document.getElementById('dp-desc').value,
+    type: detailPaneType,
   };
+  if (detailPaneType === 'question') {
+    payload.answer = ansEl ? ansEl.value : '';
+    const relVal = relEl ? relEl.value.trim() : '';
+    payload.relatedTaskId = relVal || null;
+  }
   if (!payload.title) {
-    titleEl.focus();
+    if (typeof titleEl.focus === 'function') titleEl.focus();
     return;
   }
   detailPaneDirty = false;
@@ -828,8 +995,13 @@ async function saveDetailPane() {
     method: 'PATCH',
     body: JSON.stringify(payload),
   });
-  showToast(`Saved ${selectedTaskId}`);
-  await loadBoard();
+  const hasAnswer = detailPaneType === 'question' && Boolean((payload.answer || '').trim());
+  showToast(
+    hasAnswer
+      ? `Saved answer for ${selectedTaskId} (ready for agent)`
+      : `Saved ${selectedTaskId}`
+  );
+  await Promise.all([loadBoard(), loadProjects()]);
 }
 
 async function handleDetailPaneDelete() {
@@ -911,7 +1083,15 @@ function hideTilePopover(immediate) {
   popoverAnchorEl = null;
   const pop = document.getElementById('tile-popover');
   if (pop) {
-    pop.classList.remove('open', 'prio-high', 'prio-normal', 'prio-low');
+    pop.classList.remove(
+      'open',
+      'prio-high',
+      'prio-normal',
+      'prio-low',
+      'card-question',
+      'question-answered',
+      'question-unanswered'
+    );
     pop.setAttribute('aria-hidden', 'true');
   }
 }
@@ -957,6 +1137,34 @@ function populateCategorySelect(selectedId) {
     .join('');
 }
 
+function setModalType(type) {
+  modalType = type === 'question' ? 'question' : 'task';
+  syncCardTypeFieldsUi(
+    {
+      typeGroupId: 'modal-type-group',
+      typeDataAttr: 'type',
+      relatedFieldId: 'edit-related-field',
+      answerFieldId: 'edit-answer-field',
+      titleLabelId: 'edit-title-label',
+      titleId: 'edit-title',
+      descLabelId: 'edit-desc-label',
+      descId: 'edit-desc',
+      completeBtnId: 'modal-complete-btn',
+      saveLabelId: 'modal-save-label',
+    },
+    modalType
+  );
+  const idVal = document.getElementById('edit-id')?.value || '';
+  const heading = document.getElementById('modal-heading');
+  if (heading) {
+    if (!idVal) {
+      heading.textContent = modalType === 'question' ? 'New question' : 'New task';
+    } else {
+      heading.textContent = modalType === 'question' ? 'Answer question' : 'Edit task';
+    }
+  }
+}
+
 function setModalPriority(prio) {
   modalPriority = prio;
   document.querySelectorAll('#modal-prio-group .seg-btn').forEach((btn) => {
@@ -979,31 +1187,38 @@ function resetModalDeleteButton() {
 
 function openCreateModal(categoryId, preset = {}) {
   resetModalDeleteButton();
-  document.getElementById('modal-heading').textContent = 'New task';
   document.getElementById('edit-id').value = '';
   const titleEl = document.getElementById('edit-title');
   titleEl.value = preset.title || '';
   document.getElementById('edit-desc').value = preset.description || '';
+  const ansEl = document.getElementById('edit-answer');
+  if (ansEl) ansEl.value = preset.answer || '';
   setModalPriority(preset.priority || 'normal');
   document.getElementById('modal-delete-btn').style.display = 'none';
   document.getElementById('modal-complete-btn').style.display = 'none';
   document.getElementById('modal-meta').style.display = 'none';
-  populateCategorySelect(categoryId || state.board.categories[0]?.id);
+  const targetCatId = categoryId || state.board.categories[0]?.id;
+  populateCategorySelect(targetCatId);
+  populateRelatedTaskSelect('edit-related-task', preset.relatedTaskId || '', '');
+  renderBlockedBanner('modal-blocked-banner', null);
+  const targetCat = state.board.categories.find((c) => c.id === targetCatId);
+  setModalType(preset.type || (isQuestionsCategory(targetCat) ? 'question' : 'task'));
   document.getElementById('task-modal').classList.add('open');
   autoResizeTextarea(titleEl);
   requestAnimationFrame(() => autoResizeTextarea(titleEl));
-  titleEl.focus();
+  if (typeof titleEl.focus === 'function') titleEl.focus();
 }
 
 function openEditModal(id) {
   const task = state.board.tasks.find((t) => t.id === id);
   if (!task) return;
   resetModalDeleteButton();
-  document.getElementById('modal-heading').textContent = 'Edit task';
   document.getElementById('edit-id').value = task.id;
   const titleEl = document.getElementById('edit-title');
   titleEl.value = task.title;
   document.getElementById('edit-desc').value = task.description;
+  const ansEl = document.getElementById('edit-answer');
+  if (ansEl) ansEl.value = task.answer || '';
   setModalPriority(task.priority);
   document.getElementById('modal-delete-btn').style.display = 'inline-flex';
   document.getElementById('modal-complete-btn').style.display = 'inline-flex';
@@ -1017,10 +1232,17 @@ function openEditModal(id) {
   `;
 
   populateCategorySelect(task.categoryId);
+  populateRelatedTaskSelect('edit-related-task', task.relatedTaskId || '', task.id);
+  renderBlockedBanner('modal-blocked-banner', task);
+  setModalType(isQuestion(task) ? 'question' : 'task');
   document.getElementById('task-modal').classList.add('open');
   autoResizeTextarea(titleEl);
   requestAnimationFrame(() => autoResizeTextarea(titleEl));
-  titleEl.focus();
+  if (isQuestionUnanswered(task) && ansEl && typeof ansEl.focus === 'function') {
+    ansEl.focus();
+  } else if (typeof titleEl.focus === 'function') {
+    titleEl.focus();
+  }
 }
 
 function closeModal() {
@@ -1031,14 +1253,26 @@ function closeModal() {
 async function saveTaskModal() {
   const id = document.getElementById('edit-id').value;
   const titleEl = document.getElementById('edit-title');
+  const ansEl = document.getElementById('edit-answer');
+  const relEl = document.getElementById('edit-related-task');
   const payload = {
     title: titleEl.value.trim(),
     categoryId: document.getElementById('edit-category').value,
     priority: modalPriority,
     description: document.getElementById('edit-desc').value,
+    type: modalType,
   };
+  if (modalType === 'question') {
+    payload.answer = ansEl ? ansEl.value : '';
+    const relVal = relEl ? relEl.value.trim() : '';
+    if (relVal) {
+      payload.relatedTaskId = relVal;
+    } else if (id) {
+      payload.relatedTaskId = null;
+    }
+  }
   if (!payload.title) {
-    titleEl.focus();
+    if (typeof titleEl.focus === 'function') titleEl.focus();
     return;
   }
 
@@ -1047,6 +1281,9 @@ async function saveTaskModal() {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });
+    if (modalType === 'question' && (payload.answer || '').trim()) {
+      showToast(`Saved answer for ${id} (ready for agent)`);
+    }
   } else {
     const created = await api(withProject('/api/tasks'), {
       method: 'POST',

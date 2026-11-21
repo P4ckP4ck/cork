@@ -5,10 +5,14 @@ import {
   Actor,
   ArchivedTask,
   ArchiveStore,
+  CardType,
   Category,
   Priority,
   Task,
 } from './types.js';
+
+export const QUESTIONS_CATEGORY_ID = 'cat-questions';
+export const QUESTIONS_CATEGORY_NAME = 'Questions';
 
 const BACKLOG_JSONC_HEADER = [
   '// cork — Active project backlog (managed by `cork` CLI & local web UI).',
@@ -16,6 +20,8 @@ const BACKLOG_JSONC_HEADER = [
   '// Prefer CLI for updates (keeps IDs, timestamps & atomic writes consistent):',
   '//   cork list --json',
   '//   cork add "<title>" -c "<category>" -p <low|normal|high> -d "<details>" --by agent',
+  '//   cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p <low|normal|high>] --by agent',
+  '//   cork answer <id> "<answer>"',
   '//   cork update <id> [--title ...] [--cat ...] [--prio ...] [--desc ...]',
   '//   cork done <id> --by agent  (archives automatically)',
   '',
@@ -211,6 +217,7 @@ export class BoardStorage {
         categories: [
           { id: 'cat-backlog', name: 'Backlog', order: 0 },
           { id: 'cat-bugs', name: 'Bugs', order: 1 },
+          { id: QUESTIONS_CATEGORY_ID, name: QUESTIONS_CATEGORY_NAME, order: 2 },
         ],
         tasks: [],
       };
@@ -237,18 +244,27 @@ export class BoardStorage {
       (a, b) => (a.order ?? 0) - (b.order ?? 0)
     );
     const tasks = Array.isArray(raw.tasks)
-      ? raw.tasks.map((t) => ({
-          id: String(t.id),
-          categoryId: String(t.categoryId || categories[0]?.id || 'cat-backlog'),
-          title: String(t.title || 'Untitled'),
-          description: String(t.description || ''),
-          priority: (['low', 'normal', 'high'].includes(t.priority as string)
-            ? t.priority
-            : 'normal') as Priority,
-          done: Boolean(t.done),
-          createdBy: (t.createdBy === 'agent' ? 'agent' : 'human') as Actor,
-          updatedAt: t.updatedAt || new Date().toISOString(),
-        }))
+      ? raw.tasks.map((t) => {
+          const id = String(t.id);
+          const type: CardType = t.type === 'question' ? 'question' : 'task';
+          const related = typeof t.relatedTaskId === 'string' ? t.relatedTaskId.trim() : '';
+          const normalized: Task = {
+            id,
+            categoryId: String(t.categoryId || categories[0]?.id || 'cat-backlog'),
+            type,
+            title: String(t.title || 'Untitled'),
+            description: String(t.description || ''),
+            ...(type === 'question' ? { answer: String(t.answer || '') } : {}),
+            ...(related && related !== id ? { relatedTaskId: related } : {}),
+            priority: (['low', 'normal', 'high'].includes(t.priority as string)
+              ? t.priority
+              : 'normal') as Priority,
+            done: Boolean(t.done),
+            createdBy: (t.createdBy === 'agent' ? 'agent' : 'human') as Actor,
+            updatedAt: t.updatedAt || new Date().toISOString(),
+          };
+          return normalized;
+        })
       : [];
 
     // Ensure nextTaskId is always greater than existing numeric IDs
@@ -306,6 +322,23 @@ export class BoardStorage {
       (c) => c.id.toLowerCase() === norm || c.name.toLowerCase() === norm
     );
     return match ? match.id : board.categories[0].id;
+  }
+
+  public ensureQuestionsCategory(board: ActiveBoard): Category {
+    const existing = board.categories.find(
+      (c) =>
+        c.id.toLowerCase() === QUESTIONS_CATEGORY_ID ||
+        c.name.trim().toLowerCase() === QUESTIONS_CATEGORY_NAME.toLowerCase()
+    );
+    if (existing) return existing;
+
+    const cat: Category = {
+      id: QUESTIONS_CATEGORY_ID,
+      name: QUESTIONS_CATEGORY_NAME,
+      order: board.categories.length,
+    };
+    board.categories.push(cat);
+    return cat;
   }
 
   public addCategory(name: string): Category {
@@ -394,20 +427,70 @@ export class BoardStorage {
     description?: string;
     createdBy?: Actor;
     done?: boolean;
+    type?: CardType;
+    answer?: string;
+    relatedTaskId?: string;
   }): Task {
     const board = this.readBoard();
     const id = `t-${board.nextTaskId++}`;
+    const type: CardType = params.type === 'question' ? 'question' : 'task';
+
+    let categoryId: string;
+    if (type === 'question') {
+      const norm = params.category ? params.category.trim().toLowerCase() : '';
+      const matched = norm
+        ? board.categories.find(
+            (c) => c.id.toLowerCase() === norm || c.name.trim().toLowerCase() === norm
+          )
+        : undefined;
+      categoryId = matched ? matched.id : this.ensureQuestionsCategory(board).id;
+    } else {
+      categoryId = this.resolveCategoryId(board, params.category);
+    }
+
+    const related = typeof params.relatedTaskId === 'string' ? params.relatedTaskId.trim() : '';
     const task: Task = {
       id,
-      categoryId: this.resolveCategoryId(board, params.category),
+      categoryId,
+      type,
       title: params.title.trim(),
       description: (params.description || '').trim(),
+      ...(type === 'question' ? { answer: (params.answer || '').trim() } : {}),
+      ...(type === 'question' && related && related !== id ? { relatedTaskId: related } : {}),
       priority: params.priority || 'normal',
       done: Boolean(params.done),
       createdBy: params.createdBy || 'human',
       updatedAt: new Date().toISOString(),
     };
     board.tasks.push(task);
+    this.saveBoard(board);
+    return task;
+  }
+
+  public askQuestion(params: {
+    title: string;
+    description?: string;
+    relatedTaskId?: string;
+    priority?: Priority;
+    category?: string;
+    createdBy?: Actor;
+  }): Task {
+    return this.addTask({
+      ...params,
+      type: 'question',
+      createdBy: params.createdBy ?? 'agent',
+    });
+  }
+
+  public answerQuestion(id: string, answer: string): Task | null {
+    const board = this.readBoard();
+    const task = board.tasks.find((t) => t.id === id);
+    if (!task) return null;
+    if (task.type !== 'question') {
+      throw new Error(`Item ${id} is not a question card.`);
+    }
+    task.answer = answer.trim();
+    task.updatedAt = new Date().toISOString();
     this.saveBoard(board);
     return task;
   }
@@ -420,6 +503,9 @@ export class BoardStorage {
       priority: Priority;
       category: string;
       done: boolean;
+      type: CardType;
+      answer: string;
+      relatedTaskId: string | null;
       targetIndex: number;
       beforeTaskId: string | null;
     }>
@@ -436,6 +522,27 @@ export class BoardStorage {
       task.categoryId = this.resolveCategoryId(board, patch.category);
     }
     if (patch.done !== undefined) task.done = patch.done;
+    if (patch.type !== undefined) {
+      task.type = patch.type;
+      if (task.type === 'question') {
+        task.answer = task.answer ?? '';
+      } else {
+        delete task.answer;
+        delete task.relatedTaskId;
+      }
+    }
+    if (patch.answer !== undefined && task.type === 'question') {
+      task.answer = patch.answer.trim();
+    }
+    if (patch.relatedTaskId !== undefined && task.type === 'question') {
+      const trimmedRelated =
+        typeof patch.relatedTaskId === 'string' ? patch.relatedTaskId.trim() : '';
+      if (!trimmedRelated || trimmedRelated === task.id) {
+        delete task.relatedTaskId;
+      } else {
+        task.relatedTaskId = trimmedRelated;
+      }
+    }
     task.updatedAt = new Date().toISOString();
 
     if (patch.beforeTaskId !== undefined) {
@@ -503,6 +610,8 @@ export class BoardStorage {
       id: t.id,
       categoryId: t.categoryId,
       categoryName: catMap.get(t.categoryId) || 'Unknown',
+      ...(t.type === 'question' ? { type: 'question' as CardType, answer: t.answer ?? '' } : {}),
+      ...(t.type === 'question' && t.relatedTaskId ? { relatedTaskId: t.relatedTaskId } : {}),
       title: t.title,
       description: t.description,
       priority: t.priority,
@@ -534,15 +643,32 @@ export class BoardStorage {
     if (archIdx === -1) return null;
 
     const [archived] = archive.archived.splice(archIdx, 1);
-    const targetCatId = board.categories.some((c) => c.id === archived.categoryId)
-      ? archived.categoryId
-      : this.resolveCategoryId(board, archived.categoryName);
+    const type: CardType = archived.type === 'question' ? 'question' : 'task';
+    let targetCatId: string;
+    if (board.categories.some((c) => c.id === archived.categoryId)) {
+      targetCatId = archived.categoryId;
+    } else if (type === 'question') {
+      const normName = (archived.categoryName || '').trim().toLowerCase();
+      const matched = normName
+        ? board.categories.find((c) => c.name.trim().toLowerCase() === normName)
+        : undefined;
+      targetCatId = matched ? matched.id : this.ensureQuestionsCategory(board).id;
+    } else {
+      targetCatId = this.resolveCategoryId(board, archived.categoryName);
+    }
 
+    const related =
+      typeof archived.relatedTaskId === 'string' ? archived.relatedTaskId.trim() : '';
     const restored: Task = {
       id: archived.id,
       categoryId: targetCatId,
+      type,
       title: archived.title,
       description: archived.description,
+      ...(type === 'question' ? { answer: String(archived.answer || '') } : {}),
+      ...(type === 'question' && related && related !== archived.id
+        ? { relatedTaskId: related }
+        : {}),
       priority: archived.priority,
       done: false,
       createdBy: archived.createdBy,

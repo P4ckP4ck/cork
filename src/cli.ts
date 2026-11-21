@@ -7,7 +7,7 @@ import {
 import { normalizeProjectPath, probeRunningServer, registerProject } from './registry.js';
 import { openBrowser, startServer } from './server.js';
 import { BoardStorage } from './storage.js';
-import { Actor, AgentInjectResult, Priority } from './types.js';
+import { Actor, AgentInjectResult, CardType, Priority } from './types.js';
 
 const BOOLEAN_FLAGS = new Set([
   'help',
@@ -19,6 +19,8 @@ const BOOLEAN_FLAGS = new Set([
   'archive',
   'keep',
   'update',
+  'unanswered',
+  'answered',
 ]);
 
 function parseArgs(argv: string[]) {
@@ -142,6 +144,9 @@ async function main() {
       const onlyOpen = Boolean(flags['open']);
       const catFilter = getFlag(flags, 'cat', 'c')?.trim().toLowerCase();
       const prioFilter = getFlag(flags, 'prio', 'p')?.trim().toLowerCase();
+      const typeFilter = getFlag(flags, 'type')?.trim().toLowerCase();
+      const onlyUnanswered = Boolean(flags['unanswered']);
+      const onlyAnswered = Boolean(flags['answered']);
 
       let tasks = onlyOpen ? board.tasks.filter((t) => !t.done) : board.tasks;
       if (catFilter) {
@@ -152,6 +157,16 @@ async function main() {
       }
       if (prioFilter && ['low', 'normal', 'high'].includes(prioFilter)) {
         tasks = tasks.filter((t) => t.priority === prioFilter);
+      }
+      if (typeFilter === 'task' || typeFilter === 'question') {
+        tasks = tasks.filter((t) => t.type === typeFilter);
+      }
+      if (onlyUnanswered && !onlyAnswered) {
+        tasks = tasks.filter((t) => t.type === 'question' && !(t.answer || '').trim());
+      } else if (onlyAnswered && !onlyUnanswered) {
+        tasks = tasks.filter((t) => t.type === 'question' && Boolean((t.answer || '').trim()));
+      } else if (onlyUnanswered && onlyAnswered) {
+        tasks = tasks.filter((t) => t.type === 'question');
       }
 
       if (flags['json']) {
@@ -165,15 +180,35 @@ async function main() {
       }
 
       const catMap = new Map(board.categories.map((c) => [c.id, c.name]));
+      const blockedBy = new Map<string, string[]>();
+      for (const q of board.tasks) {
+        if (!q.done && q.type === 'question' && !(q.answer || '').trim() && q.relatedTaskId) {
+          const list = blockedBy.get(q.relatedTaskId) ?? [];
+          list.push(q.id);
+          blockedBy.set(q.relatedTaskId, list);
+        }
+      }
+
       if (tasks.length === 0) {
         console.log('No active tasks.');
         return;
       }
       for (const t of tasks) {
-        const status = t.done ? '[x]' : '[ ]';
         const prio = t.priority.toUpperCase().padEnd(6);
         const cat = catMap.get(t.categoryId) || t.categoryId;
-        console.log(`${status} ${t.id} | ${prio} | ${cat} | ${t.title}`);
+        if (t.type === 'question') {
+          const isAnswered = Boolean((t.answer || '').trim());
+          const status = t.done ? '[x]' : isAnswered ? '[A]' : '[?]';
+          const relSuffix = t.relatedTaskId ? ` (for ${t.relatedTaskId})` : '';
+          const stateSuffix = isAnswered ? ' [ANSWERED]' : ' [UNANSWERED]';
+          console.log(`${status} ${t.id} | ${prio} | ${cat} | ${t.title}${relSuffix}${stateSuffix}`);
+        } else {
+          const status = t.done ? '[x]' : '[ ]';
+          const blockingIds = blockedBy.get(t.id);
+          const blockedSuffix =
+            blockingIds && blockingIds.length > 0 ? ` [BLOCKED by ${blockingIds.join(', ')}]` : '';
+          console.log(`${status} ${t.id} | ${prio} | ${cat} | ${t.title}${blockedSuffix}`);
+        }
       }
       break;
     }
@@ -191,10 +226,76 @@ async function main() {
       const priority = (['low', 'normal', 'high'].includes(prioRaw) ? prioRaw : 'normal') as Priority;
       const description = getFlag(flags, 'desc', 'd') || '';
       const by = (getFlag(flags, 'by') === 'agent' ? 'agent' : 'human') as Actor;
+      const typeRaw = getFlag(flags, 'type')?.trim().toLowerCase();
+      const type: CardType = typeRaw === 'question' ? 'question' : 'task';
+      const answer = getFlag(flags, 'answer', 'a');
+      const relatedTaskId = getFlag(flags, 'for', 'task', 'related');
 
-      const task = storage.addTask({ title, category, priority, description, createdBy: by });
+      const task = storage.addTask({
+        title,
+        category,
+        priority,
+        description,
+        createdBy: by,
+        type,
+        answer,
+        relatedTaskId,
+      });
       tryRegisterCurrentProject();
       console.log(JSON.stringify(task));
+      break;
+    }
+
+    case 'ask': {
+      const title = positional[1] || getFlag(flags, 'title', 't', 'question', 'q');
+      if (!title) {
+        console.error(
+          'Error: Question text is required. Example: cork ask "Should OAuth redirect to /app or /home?" --for t-101 --by agent'
+        );
+        process.exit(1);
+      }
+      const description = getFlag(flags, 'desc', 'd', 'context') || '';
+      const relatedTaskId = getFlag(flags, 'for', 'task', 'related');
+      const prioRaw = getFlag(flags, 'prio', 'p') || 'normal';
+      const priority = (['low', 'normal', 'high'].includes(prioRaw) ? prioRaw : 'normal') as Priority;
+      const category = getFlag(flags, 'cat', 'c');
+      const by = (getFlag(flags, 'by') === 'human' ? 'human' : 'agent') as Actor;
+
+      const question = storage.askQuestion({
+        title,
+        description,
+        relatedTaskId,
+        priority,
+        category,
+        createdBy: by,
+      });
+      tryRegisterCurrentProject();
+      console.log(JSON.stringify(question));
+      break;
+    }
+
+    case 'answer': {
+      const id = positional[1];
+      const answerText = (positional[2] ?? getFlag(flags, 'answer', 'a') ?? '').trim();
+      if (!id || !answerText) {
+        console.error(
+          'Error: Question ID and answer text are required. Example: cork answer t-105 "Redirect to /app"'
+        );
+        process.exit(1);
+      }
+      let updated;
+      try {
+        updated = storage.answerQuestion(id, answerText);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+      if (!updated) {
+        console.error(`Question ${id} not found.`);
+        process.exit(1);
+      }
+      tryRegisterCurrentProject();
+      console.log(JSON.stringify(updated));
       break;
     }
 
@@ -205,6 +306,10 @@ async function main() {
         process.exit(1);
       }
       const prioRaw = getFlag(flags, 'prio', 'p');
+      const typeRaw = getFlag(flags, 'type')?.trim().toLowerCase();
+      const relatedRaw = getFlag(flags, 'for', 'task', 'related');
+      const relatedTaskId =
+        relatedRaw !== undefined ? (relatedRaw.trim() ? relatedRaw.trim() : null) : undefined;
       const updated = storage.updateTask(id, {
         title: getFlag(flags, 'title', 't'),
         description: getFlag(flags, 'desc', 'd'),
@@ -213,6 +318,9 @@ async function main() {
           prioRaw && ['low', 'normal', 'high'].includes(prioRaw)
             ? (prioRaw as Priority)
             : undefined,
+        type: typeRaw === 'task' || typeRaw === 'question' ? (typeRaw as CardType) : undefined,
+        answer: getFlag(flags, 'answer', 'a'),
+        relatedTaskId,
       });
       if (!updated) {
         console.error(`Task ${id} not found.`);
@@ -297,6 +405,8 @@ async function main() {
             (t) =>
               t.title.toLowerCase().includes(search) ||
               t.description.toLowerCase().includes(search) ||
+              (t.answer || '').toLowerCase().includes(search) ||
+              (t.relatedTaskId || '').toLowerCase().includes(search) ||
               t.id.toLowerCase().includes(search)
           )
         : archive.archived;
@@ -310,8 +420,9 @@ async function main() {
         return;
       }
       for (const t of items) {
+        const typeTag = t.type === 'question' ? ' [Q]' : '';
         console.log(
-          `[ARCHIVE] ${t.id} | ${t.categoryName} | ${t.title} (${t.completedAt.slice(0, 10)})`
+          `[ARCHIVE]${typeTag} ${t.id} | ${t.categoryName} | ${t.title} (${t.completedAt.slice(0, 10)})`
         );
       }
       break;
@@ -352,14 +463,17 @@ async function main() {
       console.log(`Usage:
   cork [serve] [--port <n>] [--no-open] [--standalone]
                                      Start board UI (reuses shared server unless --port or --standalone)
-  cork list [--json] [--open] [-c <category>] [-p <low|normal|high>]
-                                     List active tasks
-  cork add "<title>" [-c <category>] [-p low|normal|high] [-d "<details>"] [--by agent]
+  cork list [--json] [--open] [-c <category>] [-p <low|normal|high>] [--type task|question] [--unanswered] [--answered]
+                                     List active tasks and questions
+  cork add "<title>" [-c <category>] [-p low|normal|high] [-d "<details>"] [--type task|question] [--for <id>] [--by agent]
                                      Add a new task
-  cork update <id> [--title ...] [--prio ...] [--cat ...] [--desc ...]
-                                     Update an existing task
+  cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p low|normal|high] [-c <category>] [--by agent]
+                                     Create a question card for human clarification
+  cork answer <id> "<answer>"        Record a human answer on a question card
+  cork update <id> [--title ...] [--prio ...] [--cat ...] [--desc ...] [--type ...] [--for ...] [--answer ...]
+                                     Update an existing task or question
   cork done <id> [--keep] [--by agent]
-                                     Mark a task done and archive automatically (--keep stays in backlog)
+                                     Mark a task or resolved question done and archive automatically
   cork archive                       Move all done tasks to ${storage.dirName}/${storage.archiveFilename}
   cork reopen <id>                   Restore task back to active backlog
   cork rm <id>                       Delete task from backlog or archive

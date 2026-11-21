@@ -160,12 +160,17 @@ export function listProjectsWithStats(): ProjectSummary[] {
         fs.existsSync(path.join(p.path, '.cboard', 'board.json')));
 
     let openCount = 0;
+    let unansweredQuestionCount = 0;
     if (hasBoard) {
       try {
         const board = new BoardStorage(p.path).readBoard();
         openCount = board.tasks.filter((t) => !t.done).length;
+        unansweredQuestionCount = board.tasks.filter(
+          (t) => !t.done && t.type === 'question' && !(t.answer || '').trim()
+        ).length;
       } catch {
         openCount = 0;
+        unansweredQuestionCount = 0;
       }
     }
 
@@ -176,6 +181,7 @@ export function listProjectsWithStats(): ProjectSummary[] {
       exists,
       hasBoard,
       openCount,
+      unansweredQuestionCount,
     };
   });
 }
