@@ -6,7 +6,13 @@ interface Env {
 }
 
 const PROJECT_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
-const VALID_OP_TYPES = new Set(['ADD_TASK', 'UPDATE_TASK', 'COMPLETE_TASK', 'DELETE_TASK']);
+const VALID_OP_TYPES = new Set([
+  'ADD_TASK',
+  'UPDATE_TASK',
+  'COMPLETE_TASK',
+  'DELETE_TASK',
+  'ADD_CATEGORY',
+]);
 
 const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <rect width="32" height="32" rx="8" fill="#5e6ad2"/>

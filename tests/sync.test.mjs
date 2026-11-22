@@ -124,6 +124,9 @@ function loadMobileSyncVm() {
       formatRelativeTime,
       normalizeRelayUrlInput,
       createMobileSyncStore,
+      generateTempCategoryId,
+      filterQuestionsFromTasks,
+      filterQuestionsAcrossProjects,
       MobileRelayClient,
       MobileGitHubGistClient,
       encryptMobileJsonPayload,
@@ -1552,6 +1555,306 @@ describe('cork mobile PWA & sync test suite', () => {
       unregisterProject(projDir);
       await mockGh.close();
     }
+  });
+
+  it('t-101: Mobile ADD_CATEGORY syncs via relay, resolves temp category IDs across batches, deduplicates names, and merges optimistically', async () => {
+    clearSyncConfig();
+    const relay = await startRelayServer({
+      port: 0,
+      dataDir: createTempDir('cat-relay-'),
+      quiet: true,
+    });
+    const projDir = createTempDir('cat-proj-');
+    const storage = new BoardStorage(projDir);
+    storage.ensureInitialized();
+    const existingTask = storage.addTask({
+      title: 'Move me to new column',
+      category: 'Backlog',
+      priority: 'normal',
+    });
+    registerProject(projDir);
+    const { projectId } = ensureProjectId(projDir);
+
+    try {
+      await setupSync(relay.url, relay.token, true);
+      const client = new RelayClient(relay.url, relay.token);
+
+      // 1. Mobile optimistic merge for ADD_CATEGORY + chained ADD_TASK + UPDATE_TASK + duplicate name
+      const mobile = loadMobileSyncVm();
+      const tempCatId = mobile.generateTempCategoryId();
+      assert.ok(tempCatId.startsWith('tmp-cat-'));
+
+      const initialSnapshot = {
+        projectId,
+        projectName: 'cat-proj',
+        syncedAt: '2026-11-22T00:00:00.000Z',
+        board: storage.readBoard(),
+      };
+
+      const batch1Ops = [
+        {
+          opId: 'op-cat-add-1',
+          projectId,
+          type: 'ADD_CATEGORY',
+          createdAt: '2026-11-22T00:01:00.000Z',
+          payload: { tempId: 'tmp-cat-1', name: 'In Progress' },
+        },
+        {
+          opId: 'op-cat-dup-1',
+          projectId,
+          type: 'ADD_CATEGORY',
+          createdAt: '2026-11-22T00:01:30.000Z',
+          payload: { tempId: 'tmp-cat-dup', name: '  backlog ' },
+        },
+        {
+          opId: 'op-cat-task-add',
+          projectId,
+          type: 'ADD_TASK',
+          createdAt: '2026-11-22T00:02:00.000Z',
+          payload: {
+            tempId: 'tmp-t-cat',
+            title: 'Task inside new column',
+            categoryId: 'tmp-cat-1',
+            priority: 'high',
+          },
+        },
+        {
+          opId: 'op-cat-task-move',
+          projectId,
+          type: 'UPDATE_TASK',
+          createdAt: '2026-11-22T00:03:00.000Z',
+          payload: {
+            taskId: existingTask.id,
+            categoryId: 'tmp-cat-1',
+          },
+        },
+        {
+          opId: 'op-cat-empty-skip',
+          projectId,
+          type: 'ADD_CATEGORY',
+          createdAt: '2026-11-22T00:04:00.000Z',
+          payload: { tempId: 'tmp-cat-empty', name: '   ' },
+        },
+      ];
+
+      const merged = mobile.mergeSnapshotWithOps(initialSnapshot, [], batch1Ops);
+      const pendingCol = merged.board.categories.find((c) => c.id === 'tmp-cat-1');
+      assert.ok(pendingCol);
+      assert.equal(pendingCol.name, 'In Progress');
+      assert.equal(pendingCol.pendingSync, true);
+      assert.equal(
+        merged.board.categories.filter((c) => c.name.toLowerCase() === 'backlog').length,
+        1
+      );
+      const mergedNewTask = merged.board.tasks.find((t) => t.id === 'tmp-t-cat');
+      const mergedMovedTask = merged.board.tasks.find((t) => t.id === existingTask.id);
+      assert.equal(mergedNewTask.categoryId, 'tmp-cat-1');
+      assert.equal(mergedMovedTask.categoryId, 'tmp-cat-1');
+
+      // 2. Relay accepts ADD_CATEGORY and returns it in GET /api/state
+      await client.pushOps(batch1Ops);
+      const relayState = await client.fetchState();
+      assert.equal(relayState.pendingOps.length, 5);
+      assert.ok(relayState.pendingOps.some((o) => o.type === 'ADD_CATEGORY'));
+
+      // 3. Desktop sync applies batch1Ops
+      const syncRes1 = await syncProject(projDir);
+      assert.equal(syncRes1.appliedCount, 4);
+      assert.equal(syncRes1.skippedCount, 1);
+      assert.equal(syncRes1.ackedCount, 5);
+      assert.equal(syncRes1.warnings.length, 1);
+
+      const boardAfter1 = storage.readBoard();
+      const createdCat = boardAfter1.categories.find((c) => c.name === 'In Progress');
+      assert.ok(createdCat);
+      assert.equal(
+        boardAfter1.categories.filter((c) => c.name.toLowerCase() === 'backlog').length,
+        1
+      );
+      const localNewTask = boardAfter1.tasks.find((t) => t.title === 'Task inside new column');
+      const localMovedTask = boardAfter1.tasks.find((t) => t.id === existingTask.id);
+      assert.equal(localNewTask.categoryId, createdCat.id);
+      assert.equal(localMovedTask.categoryId, createdCat.id);
+
+      const syncState = readSyncState();
+      assert.equal(syncState.projects[projectId].tempIdMap['tmp-cat-1'], createdCat.id);
+      assert.equal(syncState.projects[projectId].tempIdMap['tmp-cat-dup'], 'cat-backlog');
+
+      // 4. Cross-batch follow-up referencing tmp-cat-1 even after desktop renames category
+      storage.updateCategory(createdCat.id, 'Doing Now');
+      await client.pushOps([
+        {
+          opId: 'op-cat-cross-batch',
+          projectId,
+          type: 'ADD_TASK',
+          createdAt: '2026-11-22T00:05:00.000Z',
+          payload: {
+            tempId: 'tmp-t-cat-2',
+            title: 'Cross-batch task in renamed column',
+            categoryId: 'tmp-cat-1',
+            priority: 'normal',
+          },
+        },
+      ]);
+
+      const syncRes2 = await syncProject(projDir);
+      assert.equal(syncRes2.appliedCount, 1);
+      assert.equal(syncRes2.ackedCount, 1);
+      const crossTask = storage.readBoard().tasks.find(
+        (t) => t.title === 'Cross-batch task in renamed column'
+      );
+      assert.ok(crossTask);
+      assert.equal(crossTask.categoryId, createdCat.id);
+    } finally {
+      clearSyncConfig();
+      unregisterProject(projDir);
+      await relay.close();
+    }
+  });
+
+  it('t-102 & bundles: Mobile question filter helpers sort/filter accurately and built bundles/worker include t-101 & t-102 support', () => {
+    const mobile = loadMobileSyncVm();
+
+    const proj1Tasks = [
+      {
+        id: 't-1',
+        categoryId: 'cat-backlog',
+        type: 'task',
+        title: 'Regular task',
+        description: 'Not a question',
+        priority: 'high',
+        done: false,
+      },
+      {
+        id: 't-2',
+        categoryId: 'cat-questions',
+        type: 'question',
+        title: 'Answered high question',
+        description: '',
+        answer: 'Yes',
+        priority: 'high',
+        done: false,
+      },
+      {
+        id: 't-3',
+        categoryId: 'cat-questions',
+        type: 'question',
+        title: 'Unanswered low question',
+        description: 'Pick option A or B',
+        answer: '',
+        priority: 'low',
+        done: false,
+      },
+      {
+        id: 't-4',
+        categoryId: 'cat-backlog',
+        type: 'question',
+        title: 'Unanswered high question',
+        description: 'Urgent choice',
+        answer: '   ',
+        priority: 'high',
+        done: false,
+        relatedTaskId: 't-1',
+      },
+      {
+        id: 't-5',
+        categoryId: 'cat-questions',
+        type: 'question',
+        title: 'Done question',
+        description: '',
+        answer: 'Resolved',
+        priority: 'high',
+        done: true,
+      },
+    ];
+
+    const openOnly = mobile.filterQuestionsFromTasks(proj1Tasks, { includeDone: false });
+    assert.deepEqual(
+      Array.from(openOnly, (t) => t.id),
+      ['t-4', 't-3', 't-2']
+    );
+
+    const withDone = mobile.filterQuestionsFromTasks(proj1Tasks, { includeDone: true });
+    assert.deepEqual(
+      Array.from(withDone, (t) => t.id),
+      ['t-4', 't-3', 't-2', 't-5']
+    );
+
+    const searchAnswer = mobile.filterQuestionsFromTasks(proj1Tasks, {
+      includeDone: true,
+      query: 'option a',
+    });
+    assert.deepEqual(
+      Array.from(searchAnswer, (t) => t.id),
+      ['t-3']
+    );
+
+    const searchRelated = mobile.filterQuestionsFromTasks(proj1Tasks, {
+      includeDone: false,
+      query: 't-1',
+    });
+    assert.deepEqual(
+      Array.from(searchRelated, (t) => t.id),
+      ['t-4']
+    );
+
+    const proj2 = {
+      projectId: 'proj-2',
+      projectName: 'Project 2',
+      board: {
+        categories: [{ id: 'cat-questions', name: 'Questions', order: 0 }],
+        tasks: [
+          {
+            id: 't-20',
+            categoryId: 'cat-questions',
+            type: 'question',
+            title: 'Normal unanswered question',
+            description: '',
+            answer: '',
+            priority: 'normal',
+            done: false,
+          },
+        ],
+      },
+    };
+
+    const across = mobile.filterQuestionsAcrossProjects(
+      [{ projectId: 'proj-1', projectName: 'Project 1', board: { tasks: proj1Tasks } }, proj2],
+      ''
+    );
+    assert.deepEqual(
+      Array.from(across, (m) => m.task.id),
+      ['t-4', 't-20', 't-3', 't-2']
+    );
+
+    const acrossFiltered = mobile.filterQuestionsAcrossProjects(
+      [{ projectId: 'proj-1', projectName: 'Project 1', board: { tasks: proj1Tasks } }, proj2],
+      'normal'
+    );
+    assert.deepEqual(
+      Array.from(acrossFiltered, (m) => m.task.id),
+      ['t-20']
+    );
+
+    const mobileHtml = fs.readFileSync(path.join(repoRoot, 'dist', 'mobile.html'), 'utf-8');
+    const pagesHtml = fs.readFileSync(
+      path.join(repoRoot, 'dist', 'mobile-pages', 'index.html'),
+      'utf-8'
+    );
+    for (const html of [mobileHtml, pagesHtml]) {
+      assert.ok(html.includes('open-add-column'));
+      assert.ok(html.includes('ADD_CATEGORY'));
+      assert.ok(html.includes('toggle-hub-questions'));
+      assert.ok(html.includes('toggle-project-questions'));
+      assert.ok(html.includes('filterQuestionsFromTasks'));
+      assert.ok(html.includes('filterQuestionsAcrossProjects'));
+    }
+
+    const workerSrc = fs.readFileSync(
+      path.join(repoRoot, 'deploy', 'cloudflare', 'worker.ts'),
+      'utf-8'
+    );
+    assert.ok(workerSrc.includes("'ADD_CATEGORY'"));
   });
 });
 

@@ -11,6 +11,8 @@
   let activeCategoryByProject = Object.create(null);
   let lastQuickAddProjectId = null;
   let searchQuery = '';
+  let hubQuestionsOnly = false;
+  let projectQuestionsOnly = false;
   let isSyncing = false;
   let isOnline = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
   let syncError = '';
@@ -569,8 +571,42 @@
     return '';
   }
 
+  function renderQuestionFilterButtonHtml(action, isActive, totalQuestions, unansweredCount) {
+    const cls = [
+      'filter-pill',
+      isActive ? 'active' : '',
+      unansweredCount > 0 ? 'has-unanswered' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const badgeText =
+      unansweredCount > 0
+        ? unansweredCount + ' needs answer'
+        : totalQuestions > 0
+          ? String(totalQuestions)
+          : '';
+    const iconSvg =
+      '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+      '<circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.5"/>' +
+      '<path d="M6.3 6.2a1.8 1.8 0 0 1 3.4.7c0 1.1-1.7 1.3-1.7 2.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+      '<circle cx="8" cy="11.8" r="0.85" fill="currentColor"/>' +
+      '</svg>';
+    return (
+      '<button type="button" class="' + cls + '" data-action="' + esc(action) + '" aria-pressed="' + (isActive ? 'true' : 'false') + '">' +
+      iconSvg +
+      '<span>Questions</span>' +
+      (badgeText ? '<span class="filter-pill-badge">' + esc(badgeText) + '</span>' : '') +
+      '</button>'
+    );
+  }
+
   function renderHub(main, merged) {
     const q = searchQuery.trim().toLowerCase();
+    const allHubQuestions = filterQuestionsAcrossProjects(merged, '');
+    const totalHubQuestions = allHubQuestions.length;
+    const unansweredHubQuestions = allHubQuestions.filter(
+      (m) => !(m.task.answer || '').trim()
+    ).length;
 
     let bannerHtml = '';
     if (syncError) {
@@ -594,7 +630,47 @@
     }
 
     let contentHtml = '';
-    if (q) {
+    if (merged.length === 0) {
+      contentHtml = syncError
+        ? '<div class="empty-state">' +
+          '  <h2>Unable to sync</h2>' +
+          '  <p>' + esc(syncError) + '</p>' +
+          '</div>'
+        : '<div class="empty-state">' +
+          '  <h2>No synced projects yet</h2>' +
+          '  <p>On your computer, run <code>cork sync --all</code> (or click Sync Now in cork) to push your boards here.</p>' +
+          '</div>';
+    } else if (hubQuestionsOnly) {
+      const matches = filterQuestionsAcrossProjects(merged, searchQuery);
+      if (matches.length === 0) {
+        contentHtml =
+          '<div class="empty-state">' +
+          '  <h2>' + (q ? 'No matching questions' : 'No open questions') + '</h2>' +
+          '  <p>' +
+          (q
+            ? 'Try another keyword across your synced questions.'
+            : 'All caught up — no open questions across your synced projects.') +
+          '</p>' +
+          '</div>';
+      } else {
+        contentHtml =
+          '<div class="section-label">' +
+          (q ? 'Matching questions' : 'Questions') +
+          ' (' + matches.length + ')</div>' +
+          '<div class="task-list">' +
+          matches
+            .map((m) =>
+              renderTaskCardHtml(
+                m.proj.projectId,
+                m.task,
+                m.proj.projectName || m.proj.projectId,
+                false
+              )
+            )
+            .join('') +
+          '</div>';
+      }
+    } else if (q) {
       const matches = [];
       for (const proj of merged) {
         const blockedSet = getBlockedTaskIds(proj);
@@ -640,16 +716,6 @@
             .join('') +
           '</div>';
       }
-    } else if (merged.length === 0) {
-      contentHtml = syncError
-        ? '<div class="empty-state">' +
-          '  <h2>Unable to sync</h2>' +
-          '  <p>' + esc(syncError) + '</p>' +
-          '</div>'
-        : '<div class="empty-state">' +
-          '  <h2>No synced projects yet</h2>' +
-          '  <p>On your computer, run <code>cork sync --all</code> (or click Sync Now in cork) to push your boards here.</p>' +
-          '</div>';
     } else {
       contentHtml =
         '<div class="section-label">Projects (' + merged.length + ')</div>' +
@@ -692,17 +758,32 @@
         '</div>';
     }
 
+    const filterRowHtml =
+      merged.length > 0
+        ? '<div class="hub-filter-row">' +
+          renderQuestionFilterButtonHtml(
+            'toggle-hub-questions',
+            hubQuestionsOnly,
+            totalHubQuestions,
+            unansweredHubQuestions
+          ) +
+          '</div>'
+        : '';
+
     main.innerHTML =
       '<div class="hub-controls">' +
       '  <div class="search-box">' +
       '    <span class="search-box-icon" aria-hidden="true">' +
       '      <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
       '    </span>' +
-      '    <input id="hub-search-input" class="search-input" type="search" placeholder="Search tasks & questions..." value="' + esc(searchQuery) + '" />' +
+      '    <input id="hub-search-input" class="search-input" type="search" placeholder="' +
+      (hubQuestionsOnly ? 'Search questions...' : 'Search tasks & questions...') +
+      '" value="' + esc(searchQuery) + '" />' +
       (searchQuery
         ? '<button type="button" class="search-clear-btn" data-action="clear-search" aria-label="Clear search">×</button>'
         : '') +
       '  </div>' +
+      filterRowHtml +
       bannerHtml +
       '</div>' +
       renderInstallBannerHtml() +
@@ -720,26 +801,75 @@
       if (currentCatId) activeCategoryByProject[project.projectId] = currentCatId;
     }
 
+    const allProjectQuestions = filterQuestionsFromTasks(tasks, { includeDone: true });
+    const totalQuestions = allProjectQuestions.length;
+    const unansweredQuestions = allProjectQuestions.filter(
+      (t) => !t.done && !(t.answer || '').trim()
+    ).length;
+
     const tabsHtml = categories
       .map((cat) => {
         const count = tasks.filter((t) => !t.done && t.categoryId === cat.id).length;
-        const isActive = cat.id === currentCatId;
+        const isActive = !projectQuestionsOnly && cat.id === currentCatId;
         return (
           '<button type="button" class="cat-tab' + (isActive ? ' active' : '') + '" data-action="select-cat" data-cat-id="' + esc(cat.id) + '">' +
           '  <span>' + esc(cat.name) + '</span>' +
+          (cat.pendingSync ? '<span class="cat-tab-pending" title="Pending sync" aria-hidden="true"></span>' : '') +
           '  <span class="cat-tab-count">' + count + '</span>' +
           '</button>'
         );
       })
       .join('');
 
-    const catTasks = tasks.filter((t) => t.categoryId === currentCatId);
-    const listHtml =
-      catTasks.length === 0
-        ? '<div class="empty-state"><h2>All clear here</h2><p>Tap + below to add a task or question to this category.</p></div>'
-        : '<div class="task-list">' +
-          catTasks.map((t) => renderTaskCardHtml(project.projectId, t, '', blockedSet.has(t.id))).join('') +
-          '</div>';
+    const addColBtnHtml =
+      '<button type="button" class="cat-tab-add" data-action="open-add-column" aria-label="Add column" title="Add column">' +
+      '  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
+      '    <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>' +
+      '  </svg>' +
+      '  <span>Column</span>' +
+      '</button>';
+
+    const filterBarHtml =
+      '<div class="project-filter-bar">' +
+      renderQuestionFilterButtonHtml(
+        'toggle-project-questions',
+        projectQuestionsOnly,
+        totalQuestions,
+        unansweredQuestions
+      ) +
+      (projectQuestionsOnly ? '<span class="filter-bar-meta">All columns</span>' : '') +
+      '</div>';
+
+    let listHtml = '';
+    if (projectQuestionsOnly) {
+      const catNameById = Object.create(null);
+      for (const c of categories) {
+        catNameById[c.id] = c.name;
+      }
+      listHtml =
+        allProjectQuestions.length === 0
+          ? '<div class="empty-state"><h2>No questions</h2><p>Tap + below to add a question, or tap a column tab to view all tasks.</p></div>'
+          : '<div class="task-list">' +
+            allProjectQuestions
+              .map((t) =>
+                renderTaskCardHtml(
+                  project.projectId,
+                  t,
+                  catNameById[t.categoryId] || '',
+                  false
+                )
+              )
+              .join('') +
+            '</div>';
+    } else {
+      const catTasks = tasks.filter((t) => t.categoryId === currentCatId);
+      listHtml =
+        catTasks.length === 0
+          ? '<div class="empty-state"><h2>All clear here</h2><p>Tap + below to add a task or question to this category.</p></div>'
+          : '<div class="task-list">' +
+            catTasks.map((t) => renderTaskCardHtml(project.projectId, t, '', blockedSet.has(t.id))).join('') +
+            '</div>';
+    }
 
     const errBannerHtml = syncError
       ? '<div class="sync-banner offline" style="margin: 10px 12px 0;">' +
@@ -750,7 +880,8 @@
 
     main.innerHTML =
       errBannerHtml +
-      '<div class="cat-tabs-bar" role="tablist">' + tabsHtml + '</div>' +
+      '<div class="cat-tabs-bar" role="tablist">' + tabsHtml + addColBtnHtml + '</div>' +
+      filterBarHtml +
       listHtml;
 
     const activeTabEl = main.querySelector('.cat-tab.active');
@@ -1275,6 +1406,40 @@
       return;
     }
 
+    if (activeSheet.kind === 'add-column') {
+      panel.innerHTML =
+        '<div class="sheet-handle"></div>' +
+        '<div class="sheet-header">' +
+        '  <div class="sheet-title">Add Column</div>' +
+        '  <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">×</button>' +
+        '</div>' +
+        '<form id="add-column-form" class="field-group">' +
+        '  <div class="field-group">' +
+        '    <label class="field-label" for="add-col-name">Column Name</label>' +
+        '    <input id="add-col-name" class="input" type="text" maxlength="60" placeholder="e.g. In Progress, Review, Ideas..." value="' +
+        esc(activeSheet.name || '') +
+        '" autocomplete="off" required />' +
+        '  </div>' +
+        '  <div id="add-col-error" class="error-text' +
+        (activeSheet.error ? '' : ' hidden') +
+        '">' +
+        esc(activeSheet.error || '') +
+        '</div>' +
+        '  <div class="sheet-actions">' +
+        '    <button type="button" class="btn" data-action="close-sheet">Cancel</button>' +
+        '    <button type="submit" class="btn btn-primary">Add Column</button>' +
+        '  </div>' +
+        '</form>';
+
+      if (!activeSheet.skipFocus) {
+        setTimeout(() => {
+          const nameEl = document.getElementById('add-col-name');
+          if (nameEl) nameEl.focus();
+        }, 40);
+      }
+      return;
+    }
+
     if (activeSheet.kind === 'qr-scan') {
       panel.innerHTML =
         '<div class="sheet-handle"></div>' +
@@ -1339,6 +1504,7 @@
       renderMain();
     } else if (action === 'back-hub') {
       activeProjectId = null;
+      projectQuestionsOnly = false;
       renderAll();
     } else if (action === 'refresh') {
       void flushOutboxAndSync(false);
@@ -1348,13 +1514,31 @@
     } else if (action === 'clear-search') {
       searchQuery = '';
       renderMain();
+    } else if (action === 'toggle-hub-questions') {
+      hubQuestionsOnly = !hubQuestionsOnly;
+      renderMain();
+    } else if (action === 'toggle-project-questions') {
+      projectQuestionsOnly = !projectQuestionsOnly;
+      renderMain();
+    } else if (action === 'open-add-column') {
+      if (activeProjectId) {
+        activeSheet = {
+          kind: 'add-column',
+          projectId: activeProjectId,
+          name: '',
+          error: '',
+        };
+        renderSheet();
+      }
     } else if (action === 'open-project') {
       activeProjectId = target.getAttribute('data-project-id');
       lastQuickAddProjectId = activeProjectId;
+      projectQuestionsOnly = false;
       renderAll();
     } else if (action === 'select-cat') {
       if (activeProjectId) {
         activeCategoryByProject[activeProjectId] = target.getAttribute('data-cat-id');
+        projectQuestionsOnly = false;
         renderMain();
       }
     } else if (action === 'complete-task') {
@@ -1479,6 +1663,8 @@
       cachedState = { projects: [], pendingOps: [], serverTime: '' };
       syncError = '';
       activeProjectId = null;
+      hubQuestionsOnly = false;
+      projectQuestionsOnly = false;
       activeSheet = null;
       renderAll();
     }
@@ -1511,6 +1697,18 @@
       if (el.id === 'ed-title') activeSheet.title = el.value;
       if (el.id === 'ed-desc') activeSheet.description = el.value;
       if (el.id === 'ed-answer') activeSheet.answer = el.value;
+    } else if (activeSheet && activeSheet.kind === 'add-column') {
+      if (el.id === 'add-col-name') {
+        activeSheet.name = el.value;
+        if (activeSheet.error) {
+          activeSheet.error = '';
+          const errEl = document.getElementById('add-col-error');
+          if (errEl) {
+            errEl.textContent = '';
+            errEl.classList.add('hidden');
+          }
+        }
+      }
     }
   });
 
@@ -1699,6 +1897,39 @@
       };
       void enqueueOp(op);
       showToast(wasQuestion ? 'Question updated' : 'Task updated', null, null, 2200);
+    } else if (form.id === 'add-column-form' && activeSheet && activeSheet.kind === 'add-column') {
+      e.preventDefault();
+      const trimmed = (activeSheet.name || '').trim();
+      if (!trimmed) {
+        activeSheet.error = 'Column name is required.';
+        renderSheet();
+        return;
+      }
+      const merged = getMergedProjects();
+      const proj = merged.find((p) => p.projectId === activeSheet.projectId);
+      if (!proj) return;
+      const cats = (proj.board && proj.board.categories) || [];
+      if (cats.some((c) => String(c.name || '').trim().toLowerCase() === trimmed.toLowerCase())) {
+        activeSheet.error = 'A column named "' + trimmed + '" already exists.';
+        renderSheet();
+        return;
+      }
+      const tempId = generateTempCategoryId();
+      const op = {
+        opId: generateOpId(),
+        projectId: proj.projectId,
+        type: 'ADD_CATEGORY',
+        createdAt: new Date().toISOString(),
+        payload: {
+          tempId,
+          name: trimmed,
+        },
+      };
+      activeCategoryByProject[proj.projectId] = tempId;
+      projectQuestionsOnly = false;
+      activeSheet = null;
+      void enqueueOp(op);
+      showToast('Column added: ' + trimmed, null, null, 2500);
     }
   });
 
@@ -1712,19 +1943,23 @@
         (merged.some((p) => p.projectId === lastQuickAddProjectId) ? lastQuickAddProjectId : null) ||
         merged[0].projectId;
       const proj = merged.find((p) => p.projectId === defaultPid) || merged[0];
+      const preferQuestion = Boolean(
+        (activeProjectId && projectQuestionsOnly) || (!activeProjectId && hubQuestionsOnly)
+      );
+      const projCats = (proj.board && proj.board.categories) || [];
+      const qCat = preferQuestion ? projCats.find(isQuestionsCategoryObj) : null;
       const defaultCatId =
+        (qCat && qCat.id) ||
         activeCategoryByProject[proj.projectId] ||
-        (proj.board && proj.board.categories && proj.board.categories[0] && proj.board.categories[0].id) ||
+        (projCats[0] && projCats[0].id) ||
         '';
-      const defaultCat =
-        (proj.board && proj.board.categories && proj.board.categories.find((c) => c.id === defaultCatId)) ||
-        null;
+      const defaultCat = projCats.find((c) => c.id === defaultCatId) || null;
       activeSheet = {
         kind: 'quick-add',
         projectId: proj.projectId,
         categoryId: defaultCatId,
-        type: isQuestionsCategoryObj(defaultCat) ? 'question' : 'task',
-        typeUserChosen: false,
+        type: preferQuestion || isQuestionsCategoryObj(defaultCat) ? 'question' : 'task',
+        typeUserChosen: preferQuestion,
         relatedTaskId: '',
         title: '',
         priority: 'normal',
@@ -1876,6 +2111,7 @@
         }
         if (activeProjectId) {
           activeProjectId = null;
+          projectQuestionsOnly = false;
           renderAll();
           return;
         }

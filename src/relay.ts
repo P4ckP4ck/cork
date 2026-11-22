@@ -23,6 +23,7 @@ const VALID_OP_TYPES = new Set<SyncOpType>([
   'UPDATE_TASK',
   'COMPLETE_TASK',
   'DELETE_TASK',
+  'ADD_CATEGORY',
 ]);
 
 export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">

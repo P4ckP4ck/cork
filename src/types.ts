@@ -95,7 +95,12 @@ export interface AgentInjectResult {
 }
 
 export type SyncProvider = 'relay' | 'github-gist';
-export type SyncOpType = 'ADD_TASK' | 'UPDATE_TASK' | 'COMPLETE_TASK' | 'DELETE_TASK';
+export type SyncOpType =
+  | 'ADD_TASK'
+  | 'UPDATE_TASK'
+  | 'COMPLETE_TASK'
+  | 'DELETE_TASK'
+  | 'ADD_CATEGORY';
 
 export interface AddTaskOpPayload {
   tempId: string;
@@ -131,11 +136,17 @@ export interface DeleteTaskOpPayload {
   taskId: string;
 }
 
+export interface AddCategoryOpPayload {
+  tempId?: string;
+  name: string;
+}
+
 export type SyncOpPayload =
   | AddTaskOpPayload
   | UpdateTaskOpPayload
   | CompleteTaskOpPayload
-  | DeleteTaskOpPayload;
+  | DeleteTaskOpPayload
+  | AddCategoryOpPayload;
 
 export interface SyncOperation {
   opId: string;

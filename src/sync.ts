@@ -19,6 +19,7 @@ import {
 import { BoardStorage, writeJsonAtomic } from './storage.js';
 import {
   ActiveBoard,
+  AddCategoryOpPayload,
   AddTaskOpPayload,
   CardType,
   CompleteTaskOpPayload,
@@ -884,6 +885,26 @@ export function applyOperationsLocally(
     }
 
     switch (op.type) {
+      case 'ADD_CATEGORY': {
+        const payload = (op.payload || {}) as AddCategoryOpPayload;
+        const name = typeof payload.name === 'string' ? payload.name.trim() : '';
+        if (!name) {
+          skippedCount++;
+          warnings.push(`Skipped ADD_CATEGORY (${op.opId}): empty name.`);
+          break;
+        }
+        const board = storage.readBoard();
+        const existing = board.categories.find(
+          (c) => c.name.trim().toLowerCase() === name.toLowerCase()
+        );
+        const cat = existing ?? storage.addCategory(name);
+        if (typeof payload.tempId === 'string' && payload.tempId) {
+          rememberTempIdMapping(state, payload.tempId, cat.id);
+        }
+        appliedCount++;
+        break;
+      }
+
       case 'ADD_TASK': {
         const payload = (op.payload || {}) as AddTaskOpPayload;
         const title = typeof payload.title === 'string' ? payload.title.trim() : '';
@@ -894,9 +915,13 @@ export function applyOperationsLocally(
         }
         const board = storage.readBoard();
         const type: CardType = payload.type === 'question' ? 'question' : 'task';
-        const hasCategory = payload.categoryId !== undefined || payload.categoryName !== undefined;
+        const mappedCategoryId =
+          typeof payload.categoryId === 'string'
+            ? state.tempIdMap[payload.categoryId] ?? payload.categoryId
+            : undefined;
+        const hasCategory = mappedCategoryId !== undefined || payload.categoryName !== undefined;
         const category = hasCategory
-          ? resolveCategoryInput(board, payload.categoryId, payload.categoryName)
+          ? resolveCategoryInput(board, mappedCategoryId, payload.categoryName)
           : undefined;
         const task = storage.addTask({
           title,
@@ -927,10 +952,14 @@ export function applyOperationsLocally(
           break;
         }
         const board = storage.readBoard();
+        const mappedCategoryId =
+          typeof payload.categoryId === 'string'
+            ? state.tempIdMap[payload.categoryId] ?? payload.categoryId
+            : undefined;
         const hasCategoryUpdate =
-          payload.categoryId !== undefined || payload.categoryName !== undefined;
+          mappedCategoryId !== undefined || payload.categoryName !== undefined;
         const category = hasCategoryUpdate
-          ? resolveCategoryInput(board, payload.categoryId, payload.categoryName)
+          ? resolveCategoryInput(board, mappedCategoryId, payload.categoryName)
           : undefined;
         const type: CardType | undefined =
           payload.type === 'question' || payload.type === 'task' ? payload.type : undefined;

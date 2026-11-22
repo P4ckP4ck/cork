@@ -499,6 +499,128 @@ html, body {
   color: var(--accent);
 }
 
+.cat-tab-pending {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  flex-shrink: 0;
+}
+
+.cat-tab-add {
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 5px 10px;
+  margin-left: 4px;
+  border-radius: 999px;
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.cat-tab-add:active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Question Filter Controls */
+.hub-filter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.project-filter-bar {
+  padding: 10px 16px 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.filter-bar-meta {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.filter-pill {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: var(--shadow-sm);
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.filter-pill:active {
+  transform: scale(0.98);
+}
+
+.filter-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.filter-pill.has-unanswered {
+  border-color: rgba(217, 119, 6, 0.45);
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
+.filter-pill.has-unanswered.active {
+  background: var(--amber);
+  border-color: var(--amber);
+  color: #fff;
+}
+
+[data-theme="dark"] .filter-pill.has-unanswered.active {
+  color: #111827;
+}
+
+.filter-pill-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--column);
+  color: var(--text-secondary);
+}
+
+.filter-pill.has-unanswered .filter-pill-badge {
+  background: rgba(217, 119, 6, 0.16);
+  color: inherit;
+}
+
+.filter-pill.active .filter-pill-badge,
+.filter-pill.has-unanswered.active .filter-pill-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: inherit;
+}
+
+[data-theme="dark"] .filter-pill.has-unanswered.active .filter-pill-badge {
+  background: rgba(17, 24, 39, 0.16);
+}
+
 /* Task List & Swipe Wrapper */
 .task-list {
   padding: 12px 16px;

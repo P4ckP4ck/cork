@@ -275,6 +275,13 @@ function generateTempTaskId() {
   return 'tmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 }
 
+function generateTempCategoryId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return 'tmp-cat-' + crypto.randomUUID().slice(0, 8);
+  }
+  return 'tmp-cat-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
 function normalizePriorityValue(prio) {
   return prio === 'high' || prio === 'normal' || prio === 'low' ? prio : null;
 }
@@ -329,16 +336,45 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
   });
 
   const tempIdMap = Object.create(null);
+  const tempCatIdMap = Object.create(null);
 
   for (const op of ops) {
     const payload = op.payload || {};
-    if (op.type === 'ADD_TASK') {
+    if (op.type === 'ADD_CATEGORY') {
+      const name = typeof payload.name === 'string' ? payload.name.trim() : '';
+      if (!name) continue;
+      const existing = categories.find(
+        (c) => String(c.name || '').trim().toLowerCase() === name.toLowerCase()
+      );
+      if (existing) {
+        if (typeof payload.tempId === 'string' && payload.tempId) {
+          tempCatIdMap[payload.tempId] = existing.id;
+        }
+        continue;
+      }
+      const newCatId =
+        typeof payload.tempId === 'string' && payload.tempId
+          ? payload.tempId
+          : 'tmp-cat-' + op.opId;
+      categories.push({
+        id: newCatId,
+        name,
+        order: categories.length,
+        pendingSync: true,
+        pendingOpId: op.opId,
+      });
+      if (typeof payload.tempId === 'string' && payload.tempId) {
+        tempCatIdMap[payload.tempId] = newCatId;
+      }
+    } else if (op.type === 'ADD_TASK') {
       const title = typeof payload.title === 'string' ? payload.title.trim() : '';
       if (!title) continue;
       const newId =
         typeof payload.tempId === 'string' && payload.tempId ? payload.tempId : 'tmp-' + op.opId;
       const cardType = payload.type === 'question' ? 'question' : 'task';
-      let defaultCatId = payload.categoryId;
+      let defaultCatId =
+        (typeof payload.categoryId === 'string' && tempCatIdMap[payload.categoryId]) ||
+        payload.categoryId;
       let defaultCatName = payload.categoryName;
       if (cardType === 'question' && !defaultCatId && !defaultCatName) {
         const qCat = categories.find(
@@ -386,9 +422,12 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
         task.priority = nextPrio;
       }
       if (payload.categoryId !== undefined || payload.categoryName !== undefined) {
+        const resolvedCatId =
+          (typeof payload.categoryId === 'string' && tempCatIdMap[payload.categoryId]) ||
+          payload.categoryId;
         task.categoryId = resolveSnapshotCategoryId(
           categories,
-          payload.categoryId,
+          resolvedCatId,
           payload.categoryName
         );
       }
@@ -454,6 +493,64 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
     highCount,
     unansweredQuestionCount,
   };
+}
+
+const QUESTION_PRIORITY_ORDER = { high: 0, normal: 1, low: 2 };
+
+function questionSortRank(task) {
+  if (task && task.done) return 2;
+  return task && (task.answer || '').trim() ? 1 : 0;
+}
+
+function compareQuestions(a, b) {
+  const rankCmp = questionSortRank(a) - questionSortRank(b);
+  if (rankCmp !== 0) return rankCmp;
+  const prioA = QUESTION_PRIORITY_ORDER[a && a.priority] ?? 1;
+  const prioB = QUESTION_PRIORITY_ORDER[b && b.priority] ?? 1;
+  return prioA - prioB;
+}
+
+function filterQuestionsFromTasks(tasks, options) {
+  const opts = options || {};
+  const includeDone = Boolean(opts.includeDone);
+  const query = typeof opts.query === 'string' ? opts.query.trim().toLowerCase() : '';
+  const list = Array.isArray(tasks) ? tasks : [];
+
+  const matched = [];
+  for (const t of list) {
+    if (!t || t.type !== 'question') continue;
+    if (!includeDone && t.done) continue;
+    if (query) {
+      const hay = (
+        (t.title || '') +
+        '\n' +
+        (t.description || '') +
+        '\n' +
+        (t.answer || '') +
+        '\n' +
+        (t.relatedTaskId || '') +
+        '\n' +
+        (t.id || '')
+      ).toLowerCase();
+      if (!hay.includes(query)) continue;
+    }
+    matched.push(t);
+  }
+
+  return matched.sort(compareQuestions);
+}
+
+function filterQuestionsAcrossProjects(projects, query) {
+  const list = Array.isArray(projects) ? projects : [];
+  const matches = [];
+  for (const proj of list) {
+    const tasks = (proj && proj.board && proj.board.tasks) || [];
+    const qs = filterQuestionsFromTasks(tasks, { includeDone: false, query });
+    for (const task of qs) {
+      matches.push({ proj, task });
+    }
+  }
+  return matches.sort((a, b) => compareQuestions(a.task, b.task));
 }
 
 function createMobileSyncStore(storageObj) {
