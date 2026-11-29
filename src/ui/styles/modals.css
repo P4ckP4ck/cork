@@ -56,6 +56,13 @@
 .seg-group.seg-group-2 {
   grid-template-columns: repeat(2, 1fr);
 }
+.seg-group.seg-group-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+.seg-group.seg-group-4 .seg-btn {
+  padding: 5px 6px;
+  white-space: nowrap;
+}
 .seg-btn {
   border: none;
   background: transparent;
@@ -69,6 +76,7 @@
   transition: all 0.12s;
 }
 .seg-btn:hover { color: var(--text); }
+.seg-btn.active-hold { background: var(--hold-bg); color: var(--hold); }
 .seg-btn.active-low { background: var(--low-bg); color: var(--low); }
 .seg-btn.active-normal { background: var(--normal-bg); color: var(--normal); }
 .seg-btn.active-high { background: var(--high-bg); color: var(--high); }
@@ -365,6 +373,23 @@
 .sync-status-dot.pending { background: var(--amber); }
 .sync-status-dot.error { background: var(--high); }
 
+.sync-now-btn {
+  gap: 5px;
+}
+.sync-now-btn .sync-now-icon {
+  flex-shrink: 0;
+}
+.sync-now-btn.syncing .sync-now-icon {
+  animation: cork-spin 0.8s linear infinite;
+}
+.sync-now-btn.has-pending {
+  border-color: rgba(217, 119, 6, 0.45);
+  color: var(--amber);
+}
+@keyframes cork-spin {
+  to { transform: rotate(360deg); }
+}
+
 .modal.sync-modal {
   max-width: 600px;
 }
@@ -657,4 +682,105 @@
 .sync-project-meta {
   font-size: 11px;
   color: var(--muted);
+}
+
+/* Triage, Verification & Attachments Drawer Section */
+.workflow-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.triage-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  overflow: hidden;
+}
+.triage-details-summary {
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.triage-details-summary:hover {
+  background: var(--surface-hover);
+}
+.triage-details-body {
+  padding: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.input-with-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.input-with-btn input {
+  flex: 1;
+  min-width: 0;
+}
+
+.mono-textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.blast-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+.attach-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.attachments-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.attachments-empty {
+  font-size: 12px;
+  color: var(--muted);
+  font-style: italic;
+}
+.attachment-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 12px;
+}
+.attachment-link {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+  word-break: break-all;
+}
+.attachment-link:hover {
+  text-decoration: underline;
+}
+.attachment-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+.attachment-summary {
+  font-size: 11px;
+  color: var(--text-secondary);
 }

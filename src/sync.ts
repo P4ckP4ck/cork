@@ -16,7 +16,15 @@ import {
   listProjectsWithStats,
   normalizeProjectPath,
 } from './registry.js';
-import { BoardStorage, writeJsonAtomic } from './storage.js';
+import {
+  BoardStorage,
+  normalizeBlastRadius,
+  normalizeOptionalText,
+  normalizePriority,
+  normalizeStage,
+  normalizeStringList,
+  writeJsonAtomic,
+} from './storage.js';
 import {
   ActiveBoard,
   AddCategoryOpPayload,
@@ -24,7 +32,6 @@ import {
   CardType,
   CompleteTaskOpPayload,
   DeleteTaskOpPayload,
-  Priority,
   ProjectSummary,
   ProjectSyncResult,
   ProjectSyncState,
@@ -824,13 +831,6 @@ function resolveCategoryInput(
   return categoryId || categoryName;
 }
 
-function normalizePriority(value: unknown): Priority | undefined {
-  if (value === 'low' || value === 'normal' || value === 'high') {
-    return value;
-  }
-  return undefined;
-}
-
 function rememberAppliedOp(state: ProjectSyncState, opId: string): void {
   if (!state.appliedOpIds.includes(opId)) {
     state.appliedOpIds.push(opId);
@@ -928,9 +928,15 @@ export function applyOperationsLocally(
           type,
           category,
           priority: normalizePriority(payload.priority) || 'normal',
+          stage: normalizeStage(payload.stage),
           description: typeof payload.description === 'string' ? payload.description : '',
           answer: typeof payload.answer === 'string' ? payload.answer : undefined,
           relatedTaskId: typeof payload.relatedTaskId === 'string' ? payload.relatedTaskId : undefined,
+          files: normalizeStringList(payload.files),
+          acceptance: normalizeStringList(payload.acceptance),
+          blastRadius: normalizeBlastRadius(payload.blastRadius),
+          verifyHint: normalizeOptionalText(payload.verifyHint),
+          reviewNotes: normalizeOptionalText(payload.reviewNotes),
           createdBy: 'human',
         });
         if (typeof payload.tempId === 'string' && payload.tempId) {
@@ -971,11 +977,42 @@ export function applyOperationsLocally(
           title: typeof payload.title === 'string' ? payload.title : undefined,
           description: typeof payload.description === 'string' ? payload.description : undefined,
           priority: normalizePriority(payload.priority),
+          stage: normalizeStage(payload.stage),
           category,
           done: typeof payload.done === 'boolean' ? payload.done : undefined,
           type,
           answer: typeof payload.answer === 'string' ? payload.answer : undefined,
           relatedTaskId,
+          files:
+            payload.files === null
+              ? null
+              : Array.isArray(payload.files)
+                ? (normalizeStringList(payload.files) ?? null)
+                : undefined,
+          acceptance:
+            payload.acceptance === null
+              ? null
+              : Array.isArray(payload.acceptance)
+                ? (normalizeStringList(payload.acceptance) ?? null)
+                : undefined,
+          blastRadius:
+            payload.blastRadius === null
+              ? null
+              : payload.blastRadius && typeof payload.blastRadius === 'object'
+                ? (normalizeBlastRadius(payload.blastRadius) ?? null)
+                : undefined,
+          verifyHint:
+            payload.verifyHint === null
+              ? null
+              : typeof payload.verifyHint === 'string'
+                ? payload.verifyHint
+                : undefined,
+          reviewNotes:
+            payload.reviewNotes === null
+              ? null
+              : typeof payload.reviewNotes === 'string'
+                ? payload.reviewNotes
+                : undefined,
         });
         if (!updated) {
           skippedCount++;

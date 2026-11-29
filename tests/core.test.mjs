@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
 
@@ -17,9 +17,11 @@ let tempCorkHome = '';
 let prevCorkHome;
 
 let BoardStorage;
+let normalizePriority;
 let registerProject;
 let unregisterProject;
 let listProjectsWithStats;
+let AGENT_SNIPPET;
 let getAgentInstructionStatus;
 let injectAgentInstructions;
 let startServer;
@@ -27,6 +29,8 @@ let probeRunningServer;
 let writeServerInfo;
 let readServerInfo;
 let stopRunningServer;
+let writeSyncConfig;
+let clearSyncConfig;
 
 function createProjectDir(prefix) {
   return fs.mkdtempSync(path.join(tempRoot, prefix));
@@ -178,11 +182,12 @@ function parseProjectItems(html) {
   return items;
 }
 
-function createUiHarness({ initialSearch = '', fetchHandler }) {
+function createUiHarness({ initialSearch = '', fetchHandler, includeSyncWizard = false }) {
   const uiScripts = [
     'src/ui/scripts/state.js',
     'src/ui/scripts/render.js',
     'src/ui/scripts/interactions.js',
+    ...(includeSyncWizard ? ['src/ui/scripts/sync-wizard.js'] : []),
     'src/ui/scripts/main.js',
   ]
     .map((rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf-8'))
@@ -283,15 +288,31 @@ function createUiHarness({ initialSearch = '', fetchHandler }) {
 ;globalThis.__testExports = {
   get activeProjectPath() { return activeProjectPath; },
   get state() { return state; },
+  get filters() { return filters; },
   switchProject,
   isSameProjectPath,
   renderSidebar,
   renderBoard,
   setView,
+  setPrioFilter,
+  setStageFilter,
+  cyclePriority,
+  extractInlinePriority,
   toggleQuestionsFilter,
+  approveTaskToReady,
+  sendBackToReady,
+  signOffAndArchiveTask,
+  openEditModal,
+  saveTaskModal,
+  openDetailPane,
+  saveDetailPane,
   loadArchive,
   renderArchive,
   handleDeleteArchived,
+  triggerSyncNow: typeof triggerSyncNow !== 'undefined' ? triggerSyncNow : undefined,
+  loadSyncStatus: typeof loadSyncStatus !== 'undefined' ? loadSyncStatus : undefined,
+  handleDisconnectSync: typeof handleDisconnectSync !== 'undefined' ? handleDisconnectSync : undefined,
+  syncWizardState: typeof syncWizardState !== 'undefined' ? syncWizardState : undefined,
 };`;
   vm.runInContext(wrapped, context);
 
@@ -317,10 +338,11 @@ describe('cork core test suite', () => {
 
     const bundlePath = path.join(tempRoot, 'cork-bundle.mjs');
     const entryContents = [
-      "export { BoardStorage } from './src/storage.ts';",
+      "export { BoardStorage, normalizePriority } from './src/storage.ts';",
       "export { registerProject, unregisterProject, listProjectsWithStats, probeRunningServer, writeServerInfo, readServerInfo, stopRunningServer } from './src/registry.ts';",
-      "export { getAgentInstructionStatus, injectAgentInstructions } from './src/agent-instructions.ts';",
+      "export { AGENT_SNIPPET, getAgentInstructionStatus, injectAgentInstructions } from './src/agent-instructions.ts';",
       "export { startServer } from './src/server.ts';",
+      "export { writeSyncConfig, clearSyncConfig } from './src/sync.ts';",
     ].join('\n');
 
     await esbuild.build({
@@ -342,6 +364,7 @@ describe('cork core test suite', () => {
 
     const mod = await import(pathToFileURL(bundlePath).href);
     BoardStorage = mod.BoardStorage;
+    normalizePriority = mod.normalizePriority;
     registerProject = mod.registerProject;
     unregisterProject = mod.unregisterProject;
     listProjectsWithStats = mod.listProjectsWithStats;
@@ -349,9 +372,12 @@ describe('cork core test suite', () => {
     writeServerInfo = mod.writeServerInfo;
     readServerInfo = mod.readServerInfo;
     stopRunningServer = mod.stopRunningServer;
+    AGENT_SNIPPET = mod.AGENT_SNIPPET;
     getAgentInstructionStatus = mod.getAgentInstructionStatus;
     injectAgentInstructions = mod.injectAgentInstructions;
     startServer = mod.startServer;
+    writeSyncConfig = mod.writeSyncConfig;
+    clearSyncConfig = mod.clearSyncConfig;
   });
 
   after(() => {
@@ -467,7 +493,7 @@ describe('cork core test suite', () => {
     });
 
     const cliPath = path.join(repoRoot, 'dist', 'cli.js');
-    execFileSync(process.execPath, [cliPath, 'done', taskForCliDone.id, '--by', 'agent'], {
+    execFileSync(process.execPath, [cliPath, 'done', taskForCliDone.id, '--by', 'agent', '--force'], {
       cwd: tempDir,
       env: { ...process.env, CORK_HOME: tempCorkHome },
       encoding: 'utf-8',
@@ -1709,5 +1735,969 @@ describe('cork core test suite', () => {
         // already exited
       }
     }
+  });
+
+  it('t-105: hold priority lifecycle across storage, CLI, HTTP API, agent snippet, and desktop UI', async () => {
+    // 1. normalizePriority aliases & storage lifecycle (add, readBoard normalization, archive, reopen)
+    assert.equal(normalizePriority('hold'), 'hold');
+    assert.equal(normalizePriority('on-hold'), 'hold');
+    assert.equal(normalizePriority('ON_HOLD'), 'hold');
+    assert.equal(normalizePriority('On Hold'), 'hold');
+    assert.equal(normalizePriority('unknown'), undefined);
+
+    const tempDir = createProjectDir('t105-hold-');
+    const storage = new BoardStorage(tempDir);
+    storage.ensureInitialized();
+
+    const holdTask = storage.addTask({
+      title: 'Hold off feature',
+      category: 'Backlog',
+      priority: 'hold',
+      description: 'Do not implement yet',
+    });
+    assert.equal(holdTask.priority, 'hold');
+
+    const diskBoard = JSON.parse(
+      fs
+        .readFileSync(storage.backlogPath, 'utf-8')
+        .replace(/^\s*\/\/.*$/gm, '')
+    );
+    diskBoard.tasks.push({
+      id: 't-999',
+      categoryId: 'cat-backlog',
+      type: 'task',
+      title: 'Alias priority task',
+      description: '',
+      priority: 'on-hold',
+      done: false,
+      createdBy: 'human',
+      updatedAt: '2026-11-22T00:00:00.000Z',
+    });
+    fs.writeFileSync(storage.backlogPath, JSON.stringify(diskBoard, null, 2), 'utf-8');
+
+    const normalizedBoard = storage.readBoard();
+    assert.equal(normalizedBoard.tasks.find((t) => t.id === 't-999')?.priority, 'hold');
+
+    const archived = storage.archiveDoneTasks('human', holdTask.id);
+    assert.equal(archived.length, 1);
+    assert.equal(archived[0].priority, 'hold');
+
+    const reopened = storage.reopenTask(holdTask.id);
+    assert.ok(reopened);
+    assert.equal(reopened.priority, 'hold');
+
+    // 2. CLI add, list, update, --help, and AGENT_SNIPPET
+    const cliPath = path.join(repoRoot, 'dist', 'cli.js');
+    const runCli = (args) =>
+      execFileSync(process.execPath, [cliPath, ...args], {
+        cwd: tempDir,
+        env: { ...process.env, CORK_HOME: tempCorkHome },
+        encoding: 'utf-8',
+      });
+
+    const addedCli = JSON.parse(runCli(['add', 'Defer API v2', '-p', 'hold', '-c', 'Backlog']));
+    assert.equal(addedCli.priority, 'hold');
+
+    const aliasCli = JSON.parse(runCli(['add', 'Defer billing', '-p', 'on-hold', '-c', 'Backlog']));
+    assert.equal(aliasCli.priority, 'hold');
+
+    const normalCli = JSON.parse(runCli(['add', 'Normal work', '-p', 'normal', '-c', 'Backlog']));
+    const updatedCli = JSON.parse(runCli(['update', normalCli.id, '-p', 'hold']));
+    assert.equal(updatedCli.priority, 'hold');
+
+    const filteredJson = JSON.parse(runCli(['list', '--json', '-p', 'hold']));
+    assert.ok(filteredJson.tasks.every((t) => t.priority === 'hold'));
+    assert.ok(filteredJson.tasks.some((t) => t.id === addedCli.id));
+    assert.ok(filteredJson.tasks.some((t) => t.id === aliasCli.id));
+    assert.ok(filteredJson.tasks.some((t) => t.id === normalCli.id));
+
+    const plainOut = runCli(['list', '-p', 'hold']);
+    assert.ok(plainOut.includes('HOLD'));
+    assert.ok(plainOut.includes('[ON HOLD]'));
+
+    const helpOut = runCli(['--help']);
+    assert.ok(helpOut.includes('<hold|low|normal|high>'));
+    assert.ok(helpOut.includes('hold|low|normal|high'));
+
+    assert.ok(AGENT_SNIPPET.includes('<hold|low|normal|high>'));
+    assert.ok(AGENT_SNIPPET.includes('priority: "hold"'));
+
+    // 3. HTTP API POST & PATCH
+    const handle = await startServer(storage, {
+      port: 0,
+      shouldOpen: false,
+      registerAsSharedServer: false,
+    });
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+    const q = `project=${encodeURIComponent(tempDir)}`;
+    try {
+      const postRes = await requestJson(`${baseUrl}/api/tasks?${q}`, {
+        method: 'POST',
+        body: { title: 'HTTP hold task', priority: 'hold' },
+      });
+      assert.equal(postRes.status, 201);
+      assert.equal(postRes.data.priority, 'hold');
+
+      const patchRes = await requestJson(
+        `${baseUrl}/api/tasks/${encodeURIComponent(postRes.data.id)}?${q}`,
+        {
+          method: 'PATCH',
+          body: { priority: 'on-hold' },
+        }
+      );
+      assert.equal(patchRes.status, 200);
+      assert.equal(patchRes.data.priority, 'hold');
+    } finally {
+      await handle.close();
+    }
+
+    // 4. Desktop UI harness: inline tokens, board/list/tiles/archive rendering, filter, cyclePriority
+    const flush = () => new Promise((r) => setTimeout(r, 15));
+    const projPath = 'C:\\Users\\patri\\PycharmProjects\\cork';
+    const uiTasks = [
+      {
+        id: 't-101',
+        categoryId: 'cat-backlog',
+        type: 'task',
+        title: 'Parked redesign',
+        description: '',
+        priority: 'hold',
+        done: false,
+        createdBy: 'human',
+        updatedAt: '2026-11-22T00:00:00.000Z',
+      },
+      {
+        id: 't-102',
+        categoryId: 'cat-backlog',
+        type: 'task',
+        title: 'Active task',
+        description: '',
+        priority: 'normal',
+        done: false,
+        createdBy: 'human',
+        updatedAt: '2026-11-22T00:00:00.000Z',
+      },
+    ];
+    const archiveItems = [
+      {
+        id: 't-90',
+        categoryId: 'cat-backlog',
+        categoryName: 'Backlog',
+        type: 'task',
+        title: 'Old parked task',
+        description: '',
+        priority: 'hold',
+        createdBy: 'human',
+        completedBy: 'human',
+        completedAt: '2026-11-20T00:00:00.000Z',
+      },
+    ];
+
+    const harness = createUiHarness({
+      fetchHandler: async (url, opts) => {
+        const parsed = new URL(url, 'http://127.0.0.1:4174');
+        if (parsed.pathname === '/api/projects') {
+          return {
+            status: 200,
+            body: {
+              defaultProject: projPath,
+              projects: [{ path: projPath, name: 'cork', exists: true, openCount: 2 }],
+            },
+          };
+        }
+        if (parsed.pathname === '/api/board') {
+          return {
+            status: 200,
+            body: {
+              projectName: 'cork',
+              projectPath: projPath,
+              syncConfigured: false,
+              files: { dir: '.cork', backlog: 'backlog.jsonc', archive: 'archive.json' },
+              board: {
+                categories: [{ id: 'cat-backlog', name: 'Backlog', order: 0 }],
+                tasks: uiTasks,
+              },
+            },
+          };
+        }
+        if (parsed.pathname === '/api/archive') {
+          return { status: 200, body: { version: 1, archived: archiveItems } };
+        }
+        if (parsed.pathname === '/api/agent-instructions') {
+          return { status: 200, body: { projectDir: projPath, snippet: '', targets: [] } };
+        }
+        if (parsed.pathname.startsWith('/api/tasks/') && opts.method === 'PATCH') {
+          const taskId = decodeURIComponent(parsed.pathname.slice('/api/tasks/'.length));
+          const patch = JSON.parse(opts.body);
+          const task = uiTasks.find((t) => t.id === taskId);
+          if (task && patch.priority) task.priority = patch.priority;
+          return { status: 200, body: task || {} };
+        }
+        return { status: 404, body: { error: 'Not found' } };
+      },
+    });
+
+    await flush();
+
+    const p1 = harness.exports.extractInlinePriority('Park for later !hold', 'normal');
+    assert.equal(p1.title, 'Park for later');
+    assert.equal(p1.priority, 'hold');
+
+    const p2 = harness.exports.extractInlinePriority('Park !on-hold now', 'normal');
+    assert.equal(p2.title, 'Park now');
+    assert.equal(p2.priority, 'hold');
+
+    const p3 = harness.exports.extractInlinePriority('Keep high !h', 'normal');
+    assert.equal(p3.title, 'Keep high');
+    assert.equal(p3.priority, 'high');
+
+    const boardEl = harness.getEl('board-view');
+    assert.ok(boardEl.innerHTML.includes('prio-hold'));
+    assert.ok(boardEl.innerHTML.includes('badge-hold'));
+    assert.ok(boardEl.innerHTML.includes('>On hold</button>'));
+
+    harness.exports.setView('list');
+    assert.ok(boardEl.innerHTML.includes('list-row prio-hold'));
+    assert.ok(boardEl.innerHTML.includes('badge-hold'));
+
+    harness.exports.setView('tiles');
+    assert.ok(boardEl.innerHTML.includes('tile prio-hold'));
+    assert.ok(boardEl.innerHTML.includes('tile-hold-badge'));
+
+    await harness.exports.loadArchive();
+    const tbodyHtml = harness.getEl('archive-tbody').innerHTML;
+    assert.ok(tbodyHtml.includes('badge-hold'));
+    assert.ok(tbodyHtml.includes('>On hold</span>'));
+
+    // Filter to hold only
+    harness.exports.setView('board');
+    harness.exports.setPrioFilter('hold');
+    assert.ok(boardEl.innerHTML.includes('Parked redesign'));
+    assert.equal(boardEl.innerHTML.includes('Active task'), false);
+    harness.exports.setPrioFilter('all');
+
+    // Cycle priority: hold -> low -> normal -> high -> hold
+    await harness.exports.cyclePriority('t-101');
+    assert.equal(uiTasks[0].priority, 'low');
+    await harness.exports.cyclePriority('t-101');
+    assert.equal(uiTasks[0].priority, 'normal');
+    await harness.exports.cyclePriority('t-101');
+    assert.equal(uiTasks[0].priority, 'high');
+    await harness.exports.cyclePriority('t-101');
+    assert.equal(uiTasks[0].priority, 'hold');
+
+    for (const relPath of ['src/ui/index.html', 'dist/ui.html']) {
+      const html = fs.readFileSync(path.join(repoRoot, relPath), 'utf-8');
+      assert.ok(html.includes('data-prio="hold"'), `${relPath} missing filter/modal hold button`);
+      assert.ok(html.includes('data-dp-prio="hold"'), `${relPath} missing detail pane hold button`);
+      assert.ok(html.includes('!hold'), `${relPath} missing !hold shortcut hint`);
+    }
+  });
+
+  it('t-106: header Sync now button visibility, pending state, sync execution, error toast, and /api/board syncConfigured', async () => {
+    clearSyncConfig();
+    const tempDir = createProjectDir('t106-header-sync-');
+    const storage = new BoardStorage(tempDir);
+    storage.ensureInitialized();
+
+    const handle = await startServer(storage, {
+      port: 0,
+      shouldOpen: false,
+      registerAsSharedServer: false,
+    });
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+    try {
+      const resUnconfigured = await requestJson(`${baseUrl}/api/board`);
+      assert.equal(resUnconfigured.status, 200);
+      assert.equal(resUnconfigured.data.syncConfigured, false);
+
+      writeSyncConfig({
+        version: 1,
+        provider: 'relay',
+        relayUrl: 'http://127.0.0.1:4180',
+        token: 'test-token-123',
+        autoSync: true,
+      });
+
+      const resConfigured = await requestJson(`${baseUrl}/api/board`);
+      assert.equal(resConfigured.status, 200);
+      assert.equal(resConfigured.data.syncConfigured, true);
+
+      clearSyncConfig();
+      const resAfterClear = await requestJson(`${baseUrl}/api/board`);
+      assert.equal(resAfterClear.status, 200);
+      assert.equal(resAfterClear.data.syncConfigured, false);
+    } finally {
+      clearSyncConfig();
+      await handle.close();
+    }
+
+    const flush = () => new Promise((r) => setTimeout(r, 15));
+    const projPath = 'C:\\Users\\patri\\PycharmProjects\\cork';
+
+    // 1. Unconfigured boot hides #sync-now-btn
+    const unconfHarness = createUiHarness({
+      includeSyncWizard: true,
+      fetchHandler: async (url) => {
+        const parsed = new URL(url, 'http://127.0.0.1:4174');
+        if (parsed.pathname === '/api/projects') {
+          return {
+            status: 200,
+            body: { defaultProject: projPath, projects: [{ path: projPath, name: 'cork', exists: true, openCount: 0 }] },
+          };
+        }
+        if (parsed.pathname === '/api/board') {
+          return {
+            status: 200,
+            body: {
+              projectName: 'cork',
+              projectPath: projPath,
+              syncConfigured: false,
+              files: { dir: '.cork', backlog: 'backlog.jsonc', archive: 'archive.json' },
+              board: { categories: [{ id: 'cat-backlog', name: 'Backlog', order: 0 }], tasks: [] },
+            },
+          };
+        }
+        if (parsed.pathname === '/api/agent-instructions') {
+          return { status: 200, body: { projectDir: projPath, snippet: '', targets: [] } };
+        }
+        if (parsed.pathname === '/api/sync/status') {
+          return { status: 200, body: { configured: false, config: null, projects: [] } };
+        }
+        return { status: 404, body: { error: 'Not found' } };
+      },
+    });
+    await flush();
+    assert.equal(unconfHarness.getEl('sync-now-btn').style.display, 'none');
+
+    // 2. Configured boot shows #sync-now-btn immediately, highlights pending ops, triggers sync, handles error, hides on disconnect
+    let syncConfigured = true;
+    let pendingOpsTotal = 2;
+    let resolveSyncRequest = null;
+    let failNextSync = false;
+
+    const confHarness = createUiHarness({
+      includeSyncWizard: true,
+      fetchHandler: async (url, opts) => {
+        const parsed = new URL(url, 'http://127.0.0.1:4174');
+        if (parsed.pathname === '/api/projects') {
+          return {
+            status: 200,
+            body: { defaultProject: projPath, projects: [{ path: projPath, name: 'cork', exists: true, openCount: 0 }] },
+          };
+        }
+        if (parsed.pathname === '/api/board') {
+          return {
+            status: 200,
+            body: {
+              projectName: 'cork',
+              projectPath: projPath,
+              syncConfigured,
+              files: { dir: '.cork', backlog: 'backlog.jsonc', archive: 'archive.json' },
+              board: { categories: [{ id: 'cat-backlog', name: 'Backlog', order: 0 }], tasks: [] },
+            },
+          };
+        }
+        if (parsed.pathname === '/api/agent-instructions') {
+          return { status: 200, body: { projectDir: projPath, snippet: '', targets: [] } };
+        }
+        if (parsed.pathname === '/api/sync/status') {
+          return {
+            status: 200,
+            body: syncConfigured
+              ? {
+                  configured: true,
+                  relayReachable: true,
+                  remoteProjectCount: 1,
+                  pendingOpsTotal,
+                  config: { provider: 'relay', relayUrl: 'http://127.0.0.1:4180', autoSync: true },
+                  projects: [],
+                }
+              : { configured: false, config: null, projects: [] },
+          };
+        }
+        if (parsed.pathname === '/api/sync/environment') {
+          return { status: 200, body: { links: {}, tailscale: {}, wrangler: {}, docker: {} } };
+        }
+        if (parsed.pathname === '/api/sync/pairing') {
+          return { status: 200, body: { configured: syncConfigured } };
+        }
+        if (parsed.pathname === '/api/sync/config' && opts.method === 'DELETE') {
+          syncConfigured = false;
+          return { status: 200, body: { ok: true, removed: true } };
+        }
+        if (parsed.pathname === '/api/sync' && opts.method === 'POST') {
+          if (failNextSync) {
+            return { status: 500, body: { error: 'Relay unreachable' } };
+          }
+          pendingOpsTotal = 0;
+          return await new Promise((resolve) => {
+            resolveSyncRequest = () =>
+              resolve({
+                status: 200,
+                body: {
+                  synced: [{ projectId: 'p1', projectName: 'cork', appliedCount: 2, pushed: true }],
+                  skippedMissing: [],
+                  errors: [],
+                },
+              });
+          });
+        }
+        return { status: 404, body: { error: 'Not found' } };
+      },
+    });
+
+    await flush();
+    const syncNowBtn = confHarness.getEl('sync-now-btn');
+    const syncNowLabel = confHarness.getEl('sync-now-label');
+    assert.equal(syncNowBtn.style.display, 'inline-flex');
+    assert.equal(syncNowBtn.classList.contains('has-pending'), true);
+
+    const fetchCountBeforeSync = confHarness.fetchCalls.length;
+    const syncPromise = confHarness.exports.triggerSyncNow();
+    await flush();
+
+    // While in-flight: disabled, spinning, label updated
+    assert.equal(syncNowBtn.disabled, true);
+    assert.equal(syncNowBtn.classList.contains('syncing'), true);
+    assert.equal(syncNowLabel.textContent, 'Syncing...');
+
+    assert.ok(typeof resolveSyncRequest === 'function');
+    resolveSyncRequest();
+    await syncPromise;
+
+    assert.equal(syncNowBtn.disabled, false);
+    assert.equal(syncNowBtn.classList.contains('syncing'), false);
+    assert.equal(syncNowBtn.classList.contains('has-pending'), false);
+    assert.equal(syncNowLabel.textContent, 'Sync now');
+    assert.equal(confHarness.toasts.at(-1), 'Synced 1 project(s), applied 2 mobile update(s)');
+
+    const postSyncCalls = confHarness.fetchCalls.slice(fetchCountBeforeSync);
+    const syncPost = postSyncCalls.find((c) => c.url === '/api/sync' && c.opts.method === 'POST');
+    assert.ok(syncPost);
+    assert.deepEqual(JSON.parse(syncPost.opts.body), { all: true });
+    assert.equal(postSyncCalls.some((c) => c.url === '/api/sync/environment'), false);
+    assert.equal(postSyncCalls.some((c) => c.url === '/api/sync/pairing'), false);
+
+    // Failed sync while modal is closed surfaces toast & resets button
+    failNextSync = true;
+    await confHarness.exports.triggerSyncNow();
+    assert.equal(syncNowBtn.disabled, false);
+    assert.equal(syncNowBtn.classList.contains('syncing'), false);
+    assert.equal(confHarness.toasts.at(-1), 'Relay unreachable');
+
+    // Disconnecting hides header button
+    await confHarness.exports.handleDisconnectSync();
+    await confHarness.exports.handleDisconnectSync();
+    await flush();
+    assert.equal(syncNowBtn.style.display, 'none');
+
+    for (const relPath of ['src/ui/index.html', 'dist/ui.html']) {
+      const html = fs.readFileSync(path.join(repoRoot, relPath), 'utf-8');
+      assert.ok(html.includes('id="sync-now-btn"'), `${relPath} missing sync-now-btn`);
+      assert.ok(html.includes('onclick="triggerSyncNow()"'), `${relPath} missing triggerSyncNow()`);
+      assert.ok(html.includes('style="display:none;"'), `${relPath} missing initial display:none`);
+    }
+  });
+
+  it('triage workflow: stage transitions, --actionable filter, blockedBy, and --by agent sign-off guardrail', () => {
+    const cliDir = createProjectDir('triage-cli-');
+    const cliPath = path.join(repoRoot, 'dist', 'cli.js');
+    const runCli = (args) =>
+      execFileSync(process.execPath, [cliPath, ...args], {
+        cwd: cliDir,
+        env: { ...process.env, CORK_HOME: tempCorkHome },
+        encoding: 'utf-8',
+      });
+
+    // 1. Add task defaults to stage: inbox
+    const added = JSON.parse(runCli(['add', 'Fix wheel spin jitter', '-c', 'Bugs', '-p', 'high']));
+    assert.equal(added.stage, 'inbox');
+
+    // 2. Add a hold task in ready stage and a blocked task in ready stage
+    const holdReady = JSON.parse(
+      runCli(['add', 'Hold task in ready', '-c', 'Backlog', '-p', 'hold', '--stage', 'ready'])
+    );
+    assert.equal(holdReady.stage, 'ready');
+    assert.equal(holdReady.priority, 'hold');
+
+    const blockedReady = JSON.parse(
+      runCli(['add', 'Blocked task in ready', '-c', 'Backlog', '-p', 'normal', '--stage', 'ready'])
+    );
+    const blockingQ = JSON.parse(
+      runCli(['ask', 'Which easing curve?', '--for', blockedReady.id, '--by', 'agent'])
+    );
+    assert.equal(blockingQ.stage, undefined);
+
+    // 3. cork list --json includes blockedBy and --actionable excludes inbox, hold, and blocked
+    const listBefore = JSON.parse(runCli(['list', '--json']));
+    const blockedEntry = listBefore.tasks.find((t) => t.id === blockedReady.id);
+    assert.deepEqual(blockedEntry.blockedBy, [blockingQ.id]);
+
+    const actionableBefore = JSON.parse(runCli(['list', '--actionable', '--json']));
+    assert.equal(actionableBefore.tasks.length, 0);
+
+    // 4. Triage blocked task -> metadata saved, stage NOT changed to triaged while blocked
+    const triagedBlocked = JSON.parse(
+      runCli([
+        'triage',
+        added.id,
+        '--desc',
+        'Inspect wheel physics step',
+        '--files',
+        'src/wheel.ts,src/state.ts',
+        '--acceptance',
+        'npm test passes',
+        '--acceptance',
+        '60fps under --preset=finale_wheel',
+        '--blast-state',
+        'Wheel angle accumulator',
+        '--blast-ui',
+        'Spin HUD overlay',
+        '--blast-lifecycle',
+        'Reset timer on unmount',
+        '--verify',
+        '--preset=finale_wheel',
+        '--by',
+        'agent',
+      ])
+    );
+    assert.equal(triagedBlocked.stage, 'triaged');
+    assert.deepEqual(triagedBlocked.files, ['src/wheel.ts', 'src/state.ts']);
+    assert.deepEqual(triagedBlocked.acceptance, [
+      'npm test passes',
+      '60fps under --preset=finale_wheel',
+    ]);
+    assert.deepEqual(triagedBlocked.blastRadius, {
+      state: 'Wheel angle accumulator',
+      ui: 'Spin HUD overlay',
+      lifecycle: 'Reset timer on unmount',
+    });
+    assert.equal(triagedBlocked.verifyHint, '--preset=finale_wheel');
+
+    // Also test triage on a task blocked by an unanswered question keeps its stage
+    const inboxBlocked = JSON.parse(runCli(['add', 'Needs answer before triage', '-c', 'Backlog']));
+    const q2 = JSON.parse(runCli(['ask', 'Keep or drop?', '--for', inboxBlocked.id, '--by', 'agent']));
+    const afterBlockedTriage = JSON.parse(
+      runCli(['triage', inboxBlocked.id, '--files', 'src/foo.ts', '--by', 'agent'])
+    );
+    assert.equal(afterBlockedTriage.stage, 'inbox');
+    assert.deepEqual(afterBlockedTriage.files, ['src/foo.ts']);
+
+    // 5. cork list --stage triaged
+    const triagedList = JSON.parse(runCli(['list', '--stage', 'triaged', '--json']));
+    assert.deepEqual(
+      triagedList.tasks.map((t) => t.id),
+      [added.id]
+    );
+
+    // 6. Move to ready -> now appears in --actionable
+    const movedReady = JSON.parse(runCli(['move', added.id, 'ready']));
+    assert.equal(movedReady.stage, 'ready');
+    const actionableNow = JSON.parse(runCli(['list', '--actionable', '--json']));
+    assert.deepEqual(
+      actionableNow.tasks.map((t) => t.id),
+      [added.id]
+    );
+
+    // Move to in_progress -> no longer in --actionable
+    const movedIp = JSON.parse(runCli(['move', added.id, 'in_progress']));
+    assert.equal(movedIp.stage, 'in_progress');
+    assert.equal(JSON.parse(runCli(['list', '--actionable', '--json'])).tasks.length, 0);
+
+    // 7. cork done --by agent on task routes to review instead of archiving and prints clear stderr message
+    const guardRes = spawnSync(
+      process.execPath,
+      [cliPath, 'done', added.id, '--by', 'agent', '--notes', 'Fixed damping constant'],
+      {
+        cwd: cliDir,
+        env: { ...process.env, CORK_HOME: tempCorkHome },
+        encoding: 'utf-8',
+      }
+    );
+    assert.equal(guardRes.status, 0);
+    assert.ok(guardRes.stderr.includes('human sign-off archives tasks'));
+    const guarded = JSON.parse(guardRes.stdout);
+    assert.equal(guarded.stage, 'review');
+    assert.equal(guarded.done, false);
+    assert.equal(guarded.reviewNotes, 'Fixed damping constant');
+
+    // Task must still be in active backlog, NOT archive
+    const storage = new BoardStorage(cliDir);
+    assert.equal(
+      storage.readBoard().tasks.some((t) => t.id === added.id && t.stage === 'review'),
+      true
+    );
+    assert.equal(
+      storage.readArchive().archived.some((t) => t.id === added.id),
+      false
+    );
+
+    // cork review also moves to review with notes/verify without archiving
+    const reviewed = JSON.parse(
+      runCli(['review', added.id, '--notes', 'Verified with unit test', '--verify', '--preset=wheel2'])
+    );
+    assert.equal(reviewed.stage, 'review');
+    assert.equal(reviewed.reviewNotes, 'Verified with unit test');
+    assert.equal(reviewed.verifyHint, '--preset=wheel2');
+
+    // 8. cork done --by agent on answered question STILL archives normally
+    runCli(['answer', q2.id, 'Drop it']);
+    const archivedQ = JSON.parse(runCli(['done', q2.id, '--by', 'agent']));
+    assert.equal(archivedQ.type, 'question');
+    assert.equal(
+      storage.readArchive().archived.some((t) => t.id === q2.id),
+      true
+    );
+
+    // 9. Human sign-off (default without --by agent) archives the task and preserves metadata
+    const signedOff = JSON.parse(runCli(['done', added.id]));
+    assert.equal(signedOff.stage, 'review');
+    assert.equal(signedOff.reviewNotes, 'Verified with unit test');
+    assert.equal(
+      storage.readBoard().tasks.some((t) => t.id === added.id),
+      false
+    );
+    const archivedTask = storage.readArchive().archived.find((t) => t.id === added.id);
+    assert.ok(archivedTask);
+    assert.deepEqual(archivedTask.files, ['src/wheel.ts', 'src/state.ts']);
+
+    // Reopen preserves stage and metadata
+    const reopened = storage.reopenTask(added.id);
+    assert.ok(reopened);
+    assert.equal(reopened.stage, 'review');
+    assert.deepEqual(reopened.files, ['src/wheel.ts', 'src/state.ts']);
+  });
+
+  it('attachments & legacy compatibility: CLI --attach, HTTP snapshot/upload/download, traversal rejection, and legacy board loading', async () => {
+    // 1. Legacy board.json without stage or new fields loads cleanly
+    const legacyDir = createProjectDir('legacy-stage-');
+    const legacyCork = path.join(legacyDir, '.cork');
+    fs.mkdirSync(legacyCork, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyCork, 'board.json'),
+      JSON.stringify({
+        version: 1,
+        nextTaskId: 5,
+        categories: [{ id: 'cat-backlog', name: 'Backlog', order: 0 }],
+        tasks: [
+          {
+            id: 't-4',
+            categoryId: 'cat-backlog',
+            type: 'task',
+            title: 'Legacy card without stage',
+            description: 'Old format',
+            priority: 'normal',
+            done: false,
+            createdBy: 'human',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      }),
+      'utf-8'
+    );
+    const legacyStorage = new BoardStorage(legacyDir);
+    const legacyBoard = legacyStorage.readBoard();
+    assert.equal(legacyBoard.tasks[0].stage, 'inbox');
+    assert.equal(legacyBoard.tasks[0].files, undefined);
+    assert.equal(legacyBoard.tasks[0].attachments, undefined);
+
+    // 2. CLI --attach on add & update stores files under .cork/attachments/ and excludes bodies from backlog & list --json
+    const projDir = createProjectDir('attach-proj-');
+    const sampleLog = path.join(projDir, 'crash.log');
+    const sampleCfg = path.join(projDir, 'state.json');
+    fs.writeFileSync(sampleLog, 'PANIC at tick 42\nstack frame 1', 'utf-8');
+    fs.writeFileSync(sampleCfg, JSON.stringify({ seed: 99, level: 3 }), 'utf-8');
+
+    const cliPath = path.join(repoRoot, 'dist', 'cli.js');
+    const runCli = (args) =>
+      execFileSync(process.execPath, [cliPath, ...args], {
+        cwd: projDir,
+        env: { ...process.env, CORK_HOME: tempCorkHome },
+        encoding: 'utf-8',
+      });
+
+    const added = JSON.parse(
+      runCli(['add', 'Crash on tick 42', '-c', 'Bugs', '--attach', sampleLog])
+    );
+    assert.equal(added.attachments.length, 1);
+    assert.equal(added.attachments[0].name, 'crash.log');
+    assert.equal(added.attachments[0].path, `.cork/attachments/${added.id}-crash.log`);
+    assert.equal(
+      fs.existsSync(path.join(projDir, '.cork', 'attachments', `${added.id}-crash.log`)),
+      true
+    );
+
+    const updated = JSON.parse(runCli(['update', added.id, '--attach', sampleCfg]));
+    assert.equal(updated.attachments.length, 2);
+
+    const backlogRaw = fs.readFileSync(path.join(projDir, '.cork', 'backlog.jsonc'), 'utf-8');
+    assert.equal(backlogRaw.includes('PANIC at tick 42'), false);
+    const listOut = runCli(['list', '--json']);
+    assert.equal(listOut.includes('PANIC at tick 42'), false);
+
+    // 3. Path traversal rejection in storage
+    const projStorage = new BoardStorage(projDir);
+    assert.throws(() => projStorage.attachBuffer(added.id, 'bad', '../evil.txt'), /traversal/i);
+    assert.throws(() => projStorage.attachBuffer(added.id, 'bad', 'a\\b.txt'), /traversal/i);
+    assert.throws(() => projStorage.resolveAttachmentFile(added.id, '../backlog.jsonc'), /Invalid/);
+
+    // 4. HTTP API: POST /api/tasks with inline snapshot, POST /api/tasks/:id/attachments (JSON + multipart), GET download & traversal rejection
+    registerProject(projDir);
+    const srv = await startServer(projStorage, { port: 0, shouldOpen: false });
+    try {
+      const postRes = await requestJson(`${srv.url}/api/tasks`, {
+        method: 'POST',
+        body: {
+          title: 'In-app bug report',
+          category: 'Bugs',
+          priority: 'high',
+          stage: 'inbox',
+          snapshot: { fps: 12, scene: 'finale_wheel', error: 'NaN velocity' },
+          snapshotSummary: 'Auto-captured game state',
+        },
+      });
+      assert.equal(postRes.status, 201);
+      assert.equal(postRes.data.attachments.length, 1);
+      assert.equal(postRes.data.attachments[0].name, 'context.json');
+      assert.equal(
+        postRes.data.attachments[0].path,
+        `.cork/attachments/${postRes.data.id}-context.json`
+      );
+      assert.equal(postRes.data.attachments[0].summary, 'Auto-captured game state');
+
+      // GET attachment content
+      const dlRes = await fetch(
+        `${srv.url}/api/tasks/${encodeURIComponent(postRes.data.id)}/attachments/context.json`
+      );
+      assert.equal(dlRes.status, 200);
+      const dlJson = await dlRes.json();
+      assert.equal(dlJson.scene, 'finale_wheel');
+
+      // Traversal via URL-encoded %2e%2e%2f must be rejected with 400
+      const travRes = await fetch(
+        `${srv.url}/api/tasks/${encodeURIComponent(postRes.data.id)}/attachments/..%2fbacklog.jsonc`
+      );
+      assert.equal(travRes.status, 400);
+
+      // Multipart upload to POST /api/tasks/:id/attachments
+      const form = new FormData();
+      form.append('file', new Blob(['hello world\n'], { type: 'text/plain' }), 'notes.txt');
+      form.append('summary', 'Playtest log');
+      const mpRes = await fetch(
+        `${srv.url}/api/tasks/${encodeURIComponent(postRes.data.id)}/attachments`,
+        {
+          method: 'POST',
+          body: form,
+        }
+      );
+      assert.equal(mpRes.status, 201);
+      const mpData = await mpRes.json();
+      assert.equal(mpData.attachment.name, 'notes.txt');
+      assert.equal(mpData.attachment.summary, 'Playtest log');
+
+      // PATCH stage and triage fields
+      const patchRes = await requestJson(`${srv.url}/api/tasks/${postRes.data.id}`, {
+        method: 'PATCH',
+        body: {
+          stage: 'ready',
+          files: ['src/physics.ts'],
+          acceptance: ['No NaN velocity'],
+          verifyHint: '--preset=finale_wheel',
+        },
+      });
+      assert.equal(patchRes.status, 200);
+      assert.equal(patchRes.data.stage, 'ready');
+      assert.deepEqual(patchRes.data.files, ['src/physics.ts']);
+
+      // Oversized payload > 5MB rejected with 413
+      const hugeRes = await requestJson(
+        `${srv.url}/api/tasks/${encodeURIComponent(postRes.data.id)}/attachments`,
+        {
+          method: 'POST',
+          body: {
+            name: 'huge.txt',
+            content: 'a'.repeat(5 * 1024 * 1024 + 128),
+          },
+        }
+      );
+      assert.equal(hugeRes.status, 413);
+    } finally {
+      await srv.close();
+      unregisterProject(projDir);
+    }
+  });
+
+  it('desktop UI: stage filter, pipeline view, blocked-by-N count, Approve -> Ready, Sign Off & Archive, and AGENT_SNIPPET workflow', async () => {
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const projPath = 'C:\\work\\triage-ui';
+    const patchCalls = [];
+    const archiveCalls = [];
+    const uiTasks = [
+      {
+        id: 't-101',
+        categoryId: 'cat-backlog',
+        type: 'task',
+        title: 'Triaged card ready for approval',
+        description: 'Spec mapped',
+        priority: 'normal',
+        stage: 'triaged',
+        files: ['src/a.ts'],
+        acceptance: ['npm test'],
+        blastRadius: { state: 'store', ui: 'panel' },
+        attachments: [{ name: 'context.json', path: '.cork/attachments/t-101-context.json' }],
+        done: false,
+        createdBy: 'human',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      },
+      {
+        id: 't-102',
+        categoryId: 'cat-backlog',
+        type: 'task',
+        title: 'Review card awaiting signoff',
+        description: 'Implemented fix',
+        priority: 'high',
+        stage: 'review',
+        verifyHint: '--preset=finale_wheel',
+        reviewNotes: 'All checks passed',
+        done: false,
+        createdBy: 'agent',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      },
+      {
+        id: 't-103',
+        categoryId: 'cat-backlog',
+        type: 'task',
+        title: 'Blocked task',
+        description: '',
+        priority: 'normal',
+        stage: 'inbox',
+        done: false,
+        createdBy: 'human',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      },
+      {
+        id: 't-104',
+        categoryId: 'cat-questions',
+        type: 'question',
+        title: 'Q1?',
+        description: '',
+        answer: '',
+        relatedTaskId: 't-103',
+        priority: 'high',
+        done: false,
+        createdBy: 'agent',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      },
+      {
+        id: 't-105',
+        categoryId: 'cat-questions',
+        type: 'question',
+        title: 'Q2?',
+        description: '',
+        answer: '',
+        relatedTaskId: 't-103',
+        priority: 'normal',
+        done: false,
+        createdBy: 'agent',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      },
+    ];
+
+    const harness = createUiHarness({
+      fetchHandler: async (url, opts) => {
+        const parsed = new URL(url, 'http://127.0.0.1:4174');
+        if (parsed.pathname === '/api/projects') {
+          return {
+            status: 200,
+            body: { defaultProject: projPath, projects: [{ path: projPath, name: 'triage-ui', exists: true, openCount: uiTasks.length }] },
+          };
+        }
+        if (parsed.pathname === '/api/board') {
+          return {
+            status: 200,
+            body: {
+              projectName: 'triage-ui',
+              projectPath: projPath,
+              syncConfigured: false,
+              files: { dir: '.cork', backlog: 'backlog.jsonc', archive: 'archive.json' },
+              board: {
+                categories: [
+                  { id: 'cat-backlog', name: 'Backlog', order: 0 },
+                  { id: 'cat-questions', name: 'Questions', order: 1 },
+                ],
+                tasks: uiTasks,
+              },
+            },
+          };
+        }
+        if (parsed.pathname === '/api/agent-instructions') {
+          return { status: 200, body: { projectDir: projPath, snippet: AGENT_SNIPPET, targets: [] } };
+        }
+        if (parsed.pathname.endsWith('/archive') && opts.method === 'POST') {
+          const tid = decodeURIComponent(parsed.pathname.split('/')[3]);
+          archiveCalls.push(tid);
+          const idx = uiTasks.findIndex((t) => t.id === tid);
+          if (idx !== -1) uiTasks.splice(idx, 1);
+          return { status: 200, body: { id: tid } };
+        }
+        if (parsed.pathname.startsWith('/api/tasks/') && opts.method === 'PATCH') {
+          const tid = decodeURIComponent(parsed.pathname.slice('/api/tasks/'.length));
+          const body = JSON.parse(opts.body);
+          patchCalls.push({ tid, body });
+          const task = uiTasks.find((t) => t.id === tid);
+          if (task && body.stage) task.stage = body.stage;
+          return { status: 200, body: task || {} };
+        }
+        return { status: 404, body: { error: 'Not found' } };
+      },
+    });
+
+    await flush();
+    const boardEl = harness.getEl('board-view');
+    assert.ok(boardEl.innerHTML.includes('badge-stage-triaged'));
+    assert.ok(boardEl.innerHTML.includes('Approve → Ready'));
+    assert.ok(boardEl.innerHTML.includes('Sign Off &amp; Archive'));
+    assert.ok(boardEl.innerHTML.includes('Send Back → Ready'));
+    assert.ok(boardEl.innerHTML.includes('Blocked by 2 questions'));
+    assert.ok(boardEl.innerHTML.includes('--preset=finale_wheel'));
+
+    // Pipeline view renders all 5 stage columns
+    harness.exports.setView('pipeline');
+    assert.ok(boardEl.innerHTML.includes('data-stage="inbox"'));
+    assert.ok(boardEl.innerHTML.includes('data-stage="triaged"'));
+    assert.ok(boardEl.innerHTML.includes('data-stage="ready"'));
+    assert.ok(boardEl.innerHTML.includes('data-stage="in_progress"'));
+    assert.ok(boardEl.innerHTML.includes('data-stage="review"'));
+
+    // Stage filter
+    harness.exports.setView('board');
+    harness.exports.setStageFilter('review');
+    assert.ok(boardEl.innerHTML.includes('Review card awaiting signoff'));
+    assert.equal(boardEl.innerHTML.includes('Triaged card ready for approval'), false);
+    harness.exports.setStageFilter('all');
+
+    // One-click actions
+    await harness.exports.approveTaskToReady('t-101');
+    assert.equal(patchCalls.at(-1).tid, 't-101');
+    assert.equal(patchCalls.at(-1).body.stage, 'ready');
+
+    await harness.exports.signOffAndArchiveTask('t-102');
+    assert.deepEqual(archiveCalls, ['t-102']);
+
+    // Edit modal renders triage fields & attachments
+    harness.exports.openEditModal('t-101');
+    assert.equal(harness.getEl('edit-files').value, 'src/a.ts');
+    assert.equal(harness.getEl('edit-acceptance').value, 'npm test');
+    assert.equal(harness.getEl('edit-blast-state').value, 'store');
+    assert.ok(harness.getEl('modal-attachments-list').innerHTML.includes('context.json'));
+
+    // AGENT_SNIPPET documents two-phase workflow and disk paths
+    assert.ok(AGENT_SNIPPET.includes('.cork/backlog.jsonc'));
+    assert.ok(AGENT_SNIPPET.includes('.cork/archive.json'));
+    assert.ok(AGENT_SNIPPET.includes('.cork/attachments/'));
+    assert.ok(AGENT_SNIPPET.includes('cork triage'));
+    assert.ok(AGENT_SNIPPET.includes('cork list --actionable --json'));
+    assert.ok(AGENT_SNIPPET.includes('cork review'));
   });
 });

@@ -118,6 +118,7 @@ function loadMobileSyncVm() {
     ;globalThis.__mobileExports = {
       mergeSnapshotWithOps,
       parseQuickPriority,
+      normalizeStageValue,
       extractPairTokenFromHash,
       extractPairingFromHash,
       parseScannedPairingUrl,
@@ -1855,6 +1856,218 @@ describe('cork mobile PWA & sync test suite', () => {
       'utf-8'
     );
     assert.ok(workerSrc.includes("'ADD_CATEGORY'"));
+  });
+
+  it('t-105: hold priority works across Mobile PWA sync.js, applyOperationsLocally, and built mobile bundles', () => {
+    const mobile = loadMobileSyncVm();
+
+    const parsedHold = mobile.parseQuickPriority('Defer redesign !hold', 'normal');
+    assert.equal(parsedHold.title, 'Defer redesign');
+    assert.equal(parsedHold.priority, 'hold');
+
+    const parsedOnHold = mobile.parseQuickPriority('Defer !on-hold task', 'normal');
+    assert.equal(parsedOnHold.title, 'Defer task');
+    assert.equal(parsedOnHold.priority, 'hold');
+
+    const parsedHigh = mobile.parseQuickPriority('Urgent !h task', 'normal');
+    assert.equal(parsedHigh.title, 'Urgent task');
+    assert.equal(parsedHigh.priority, 'high');
+
+    const projDir = createTempDir('hold-sync-proj-');
+    const storage = new BoardStorage(projDir);
+    storage.ensureInitialized();
+    const existing = storage.addTask({ title: 'Existing task', category: 'Backlog', priority: 'normal' });
+
+    const snapshot = {
+      projectId: 'hold-sync-proj',
+      projectName: 'hold-sync',
+      syncedAt: '2026-11-22T00:00:00.000Z',
+      board: storage.readBoard(),
+    };
+
+    const ops = [
+      {
+        opId: 'op-hold-add',
+        projectId: 'hold-sync-proj',
+        type: 'ADD_TASK',
+        createdAt: '2026-11-22T00:01:00.000Z',
+        payload: {
+          tempId: 'tmp-hold-1',
+          title: 'Parked mobile task',
+          categoryId: 'cat-backlog',
+          priority: 'hold',
+        },
+      },
+      {
+        opId: 'op-hold-update',
+        projectId: 'hold-sync-proj',
+        type: 'UPDATE_TASK',
+        createdAt: '2026-11-22T00:02:00.000Z',
+        payload: {
+          taskId: existing.id,
+          priority: 'on-hold',
+        },
+      },
+    ];
+
+    const merged = mobile.mergeSnapshotWithOps(snapshot, [], ops);
+    assert.equal(merged.board.tasks.find((t) => t.id === 'tmp-hold-1')?.priority, 'hold');
+    assert.equal(merged.board.tasks.find((t) => t.id === existing.id)?.priority, 'hold');
+
+    const sortedQuestions = mobile.filterQuestionsFromTasks(
+      [
+        { id: 'q-hold', type: 'question', title: 'Hold Q', answer: '', priority: 'hold', done: false },
+        { id: 'q-low', type: 'question', title: 'Low Q', answer: '', priority: 'low', done: false },
+        { id: 'q-high', type: 'question', title: 'High Q', answer: '', priority: 'high', done: false },
+        { id: 'q-norm', type: 'question', title: 'Normal Q', answer: '', priority: 'normal', done: false },
+      ],
+      { includeDone: false }
+    );
+    assert.deepEqual(
+      Array.from(sortedQuestions, (t) => t.id),
+      ['q-high', 'q-norm', 'q-low', 'q-hold']
+    );
+
+    const projState = { projectId: 'hold-sync-proj', lastSyncedAt: '', appliedOpIds: [], tempIdMap: {} };
+    const outcome = applyOperationsLocally(storage, ops, projState);
+    assert.equal(outcome.appliedCount, 2);
+    assert.equal(outcome.skippedCount, 0);
+
+    const boardAfter = storage.readBoard();
+    assert.equal(boardAfter.tasks.find((t) => t.id === existing.id)?.priority, 'hold');
+    assert.equal(boardAfter.tasks.find((t) => t.id === projState.tempIdMap['tmp-hold-1'])?.priority, 'hold');
+
+    const mobileHtml = fs.readFileSync(path.join(repoRoot, 'dist', 'mobile.html'), 'utf-8');
+    const pagesHtml = fs.readFileSync(
+      path.join(repoRoot, 'dist', 'mobile-pages', 'index.html'),
+      'utf-8'
+    );
+    for (const html of [mobileHtml, pagesHtml]) {
+      assert.ok(html.includes('prio-hold'));
+      assert.ok(html.includes('active-hold'));
+    }
+  });
+
+  it('workflow stage, triage metadata, legacy snapshot compatibility, and attachment metadata-only sync', () => {
+    const mobile = loadMobileSyncVm();
+    assert.equal(mobile.normalizeStageValue('in-progress'), 'in_progress');
+    assert.equal(mobile.normalizeStageValue('triaged'), 'triaged');
+
+    const projDir = createTempDir('workflow-sync-');
+    const storage = new BoardStorage(projDir);
+    storage.ensureInitialized();
+    const task = storage.addTask({
+      title: 'Sync triage task',
+      category: 'Bugs',
+      priority: 'high',
+      stage: 'inbox',
+    });
+    const snapFile = path.join(projDir, 'state.json');
+    fs.writeFileSync(snapFile, JSON.stringify({ secretBody: 'DO_NOT_SYNC_BODY' }), 'utf-8');
+    storage.attachFile(task.id, snapFile);
+
+    // Snapshot pushed over sync must include attachment metadata only, not file content
+    const boardSnap = storage.readBoard();
+    assert.equal(JSON.stringify(boardSnap).includes('DO_NOT_SYNC_BODY'), false);
+    assert.equal(boardSnap.tasks[0].attachments[0].name, 'state.json');
+
+    // Legacy snapshot without stage merges cleanly with default stage: inbox
+    const legacySnapshot = {
+      projectId: 'wf-proj',
+      projectName: 'wf',
+      syncedAt: '2026-11-29T00:00:00.000Z',
+      board: {
+        version: 1,
+        nextTaskId: 200,
+        categories: [{ id: 'cat-bugs', name: 'Bugs', order: 0 }],
+        tasks: [
+          {
+            id: task.id,
+            categoryId: 'cat-bugs',
+            type: 'task',
+            title: 'Legacy task',
+            description: '',
+            priority: 'normal',
+            done: false,
+            createdBy: 'human',
+            updatedAt: '2026-11-29T00:00:00.000Z',
+          },
+        ],
+      },
+    };
+    const mergedLegacy = mobile.mergeSnapshotWithOps(legacySnapshot, [], []);
+    assert.equal(mergedLegacy.board.tasks[0].stage, 'inbox');
+
+    const ops = [
+      {
+        opId: 'op-wf-add',
+        projectId: 'wf-proj',
+        type: 'ADD_TASK',
+        createdAt: '2026-11-29T00:01:00.000Z',
+        payload: {
+          tempId: 'tmp-wf-1',
+          title: 'Mobile triaged item',
+          categoryId: 'cat-bugs',
+          stage: 'triaged',
+          files: ['src/app.ts'],
+          acceptance: ['npm test'],
+          blastRadius: { ui: 'card badge' },
+          verifyHint: 'Open board',
+        },
+      },
+      {
+        opId: 'op-wf-upd',
+        projectId: 'wf-proj',
+        type: 'UPDATE_TASK',
+        createdAt: '2026-11-29T00:02:00.000Z',
+        payload: {
+          taskId: task.id,
+          stage: 'ready',
+          files: ['src/sync.ts'],
+          reviewNotes: 'Approved from mobile',
+        },
+      },
+    ];
+
+    const mergedOps = mobile.mergeSnapshotWithOps(legacySnapshot, [], ops);
+    const addedMerged = JSON.parse(
+      JSON.stringify(mergedOps.board.tasks.find((t) => t.id === 'tmp-wf-1'))
+    );
+    assert.equal(addedMerged.stage, 'triaged');
+    assert.deepEqual(addedMerged.files, ['src/app.ts']);
+    assert.equal(addedMerged.verifyHint, 'Open board');
+    const updatedMerged = JSON.parse(
+      JSON.stringify(mergedOps.board.tasks.find((t) => t.id === task.id))
+    );
+    assert.equal(updatedMerged.stage, 'ready');
+    assert.equal(updatedMerged.reviewNotes, 'Approved from mobile');
+
+    // Apply ops locally to BoardStorage
+    const projState = { projectId: 'wf-proj', lastSyncedAt: '', appliedOpIds: [], tempIdMap: {} };
+    const outcome = applyOperationsLocally(storage, ops, projState);
+    assert.equal(outcome.appliedCount, 2);
+    assert.equal(outcome.skippedCount, 0);
+
+    const boardAfter = storage.readBoard();
+    const localUpdated = boardAfter.tasks.find((t) => t.id === task.id);
+    assert.equal(localUpdated.stage, 'ready');
+    assert.deepEqual(localUpdated.files, ['src/sync.ts']);
+    assert.equal(localUpdated.reviewNotes, 'Approved from mobile');
+    const localAdded = boardAfter.tasks.find((t) => t.id === projState.tempIdMap['tmp-wf-1']);
+    assert.equal(localAdded.stage, 'triaged');
+    assert.deepEqual(localAdded.blastRadius, { ui: 'card badge' });
+
+    // Built desktop and mobile bundles include stage filter, Pipeline view, and workflow quick actions
+    const uiHtml = fs.readFileSync(path.join(repoRoot, 'dist', 'ui.html'), 'utf-8');
+    assert.ok(uiHtml.includes('stage-filter-group'));
+    assert.ok(uiHtml.includes('data-view="pipeline"'));
+    assert.ok(uiHtml.includes('Approve → Ready'));
+    assert.ok(uiHtml.includes('Sign Off &amp; Archive'));
+
+    const mobileHtml = fs.readFileSync(path.join(repoRoot, 'dist', 'mobile.html'), 'utf-8');
+    assert.ok(mobileHtml.includes('stage-filter-bar'));
+    assert.ok(mobileHtml.includes('Approve → Ready'));
+    assert.ok(mobileHtml.includes('Sign Off &amp; Archive'));
   });
 });
 

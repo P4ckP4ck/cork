@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import {
@@ -15,7 +16,14 @@ import {
 } from './registry.js';
 import { startRelayServer } from './relay.js';
 import { openBrowser, startServer } from './server.js';
-import { BoardStorage } from './storage.js';
+import {
+  BoardStorage,
+  MAX_ATTACHMENT_BYTES,
+  TASK_STAGES,
+  normalizeBlastRadius,
+  normalizePriority,
+  normalizeStage,
+} from './storage.js';
 import {
   DEFAULT_GITHUB_PWA_URL,
   buildConfigPairingUrl,
@@ -28,7 +36,14 @@ import {
   syncAllProjects,
   syncProject,
 } from './sync.js';
-import { Actor, AgentInjectResult, CardType, Priority, ProjectSyncResult } from './types.js';
+import {
+  Actor,
+  AgentInjectResult,
+  CardType,
+  ProjectSyncResult,
+  TaskBlastRadius,
+  TaskStage,
+} from './types.js';
 
 const BOOLEAN_FLAGS = new Set([
   'help',
@@ -42,6 +57,8 @@ const BOOLEAN_FLAGS = new Set([
   'update',
   'unanswered',
   'answered',
+  'actionable',
+  'force',
   'all',
   'push-only',
   'pull-only',
@@ -51,9 +68,74 @@ const BOOLEAN_FLAGS = new Set([
   'restart',
 ]);
 
+const VALUE_FLAGS = new Set([
+  'port',
+  'p',
+  'cat',
+  'c',
+  'prio',
+  'type',
+  'stage',
+  's',
+  'title',
+  't',
+  'desc',
+  'd',
+  'context',
+  'by',
+  'answer',
+  'a',
+  'for',
+  'task',
+  'related',
+  'question',
+  'q',
+  'files',
+  'acceptance',
+  'blast-state',
+  'blast-ui',
+  'blast-lifecycle',
+  'verify',
+  'notes',
+  'review-notes',
+  'attach',
+  'search',
+  'host',
+  'data',
+  'token',
+  'public-url',
+  'url',
+  'u',
+  'gist',
+  'g',
+  'key',
+  'k',
+  'pwa-url',
+]);
+
+function isKnownCliFlagToken(token: string): boolean {
+  if (token.startsWith('--')) {
+    const raw = token.slice(2);
+    const name = raw.includes('=') ? raw.slice(0, raw.indexOf('=')) : raw;
+    return BOOLEAN_FLAGS.has(name) || VALUE_FLAGS.has(name);
+  }
+  if (token.startsWith('-') && token.length === 2) {
+    const name = token.slice(1);
+    return BOOLEAN_FLAGS.has(name) || VALUE_FLAGS.has(name);
+  }
+  return false;
+}
+
 function parseArgs(argv: string[]) {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
+  const multiFlags: Record<string, string[]> = {};
+
+  const recordStringFlag = (key: string, val: string) => {
+    flags[key] = val;
+    if (!multiFlags[key]) multiFlags[key] = [];
+    multiFlags[key].push(val);
+  };
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -61,12 +143,12 @@ function parseArgs(argv: string[]) {
       const eqIdx = arg.indexOf('=');
       if (eqIdx !== -1) {
         const key = arg.slice(2, eqIdx);
-        flags[key] = arg.slice(eqIdx + 1);
+        recordStringFlag(key, arg.slice(eqIdx + 1));
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith('-')) {
-          flags[key] = next;
+        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && (!next.startsWith('-') || !isKnownCliFlagToken(next))) {
+          recordStringFlag(key, next);
           i++;
         } else {
           flags[key] = true;
@@ -75,8 +157,8 @@ function parseArgs(argv: string[]) {
     } else if (arg.startsWith('-') && arg.length === 2) {
       const key = arg.slice(1);
       const next = argv[i + 1];
-      if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith('-')) {
-        flags[key] = next;
+      if (!BOOLEAN_FLAGS.has(key) && next !== undefined && (!next.startsWith('-') || !isKnownCliFlagToken(next))) {
+        recordStringFlag(key, next);
         i++;
       } else {
         flags[key] = true;
@@ -85,7 +167,7 @@ function parseArgs(argv: string[]) {
       positional.push(arg);
     }
   }
-  return { positional, flags };
+  return { positional, flags, multiFlags };
 }
 
 function getFlag(flags: Record<string, string | boolean>, ...names: string[]): string | undefined {
@@ -93,6 +175,78 @@ function getFlag(flags: Record<string, string | boolean>, ...names: string[]): s
     if (typeof flags[n] === 'string') return flags[n] as string;
   }
   return undefined;
+}
+
+function getMultiFlag(multiFlags: Record<string, string[]>, ...names: string[]): string[] {
+  const values: string[] = [];
+  for (const n of names) {
+    if (Array.isArray(multiFlags[n])) {
+      values.push(...multiFlags[n]);
+    }
+  }
+  return values;
+}
+
+function parseListFlag(
+  multiFlags: Record<string, string[]>,
+  splitCommas: boolean,
+  ...names: string[]
+): string[] | undefined {
+  const rawValues = getMultiFlag(multiFlags, ...names);
+  if (rawValues.length === 0) return undefined;
+  const out: string[] = [];
+  for (const raw of rawValues) {
+    const parts = splitCommas ? raw.split(/[,\n]/) : raw.split(/\n/);
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (trimmed) out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function parseBlastRadiusFlags(flags: Record<string, string | boolean>): TaskBlastRadius | undefined {
+  const state = getFlag(flags, 'blast-state');
+  const ui = getFlag(flags, 'blast-ui');
+  const lifecycle = getFlag(flags, 'blast-lifecycle');
+  if (state === undefined && ui === undefined && lifecycle === undefined) {
+    return undefined;
+  }
+  return normalizeBlastRadius({ state, ui, lifecycle }) ?? {};
+}
+
+function validateAttachmentPaths(cwd: string, attachPaths: string[]): string[] {
+  const resolvedPaths: string[] = [];
+  for (const rawPath of attachPaths) {
+    const resolved = path.resolve(cwd, rawPath);
+    if (!fs.existsSync(resolved)) {
+      console.error(`Error: Attachment file not found: ${rawPath}`);
+      process.exit(1);
+    }
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      console.error(`Error: Attachment path is not a file: ${rawPath}`);
+      process.exit(1);
+    }
+    if (stat.size > MAX_ATTACHMENT_BYTES) {
+      console.error(
+        `Error: Attachment "${rawPath}" exceeds maximum size of ${MAX_ATTACHMENT_BYTES} bytes.`
+      );
+      process.exit(1);
+    }
+    resolvedPaths.push(resolved);
+  }
+  return resolvedPaths;
+}
+
+function requireValidStageFlag(raw: string | undefined): TaskStage | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = normalizeStage(raw);
+  if (!parsed) {
+    console.error(`Error: Invalid stage "${raw}". Valid stages: ${TASK_STAGES.join(', ')}`);
+    process.exit(1);
+  }
+  return parsed;
 }
 
 function tryRegisterCurrentProject(): void {
@@ -266,7 +420,7 @@ async function runSyncWizardCli(autoSync: boolean, noQr: boolean): Promise<void>
 }
 
 async function main() {
-  const { positional, flags } = parseArgs(process.argv.slice(2));
+  const { positional, flags, multiFlags } = parseArgs(process.argv.slice(2));
   const cmd = flags['help'] || flags['h'] ? 'help' : positional[0] || 'serve';
   const cwd = process.cwd();
   const storage = new BoardStorage(cwd);
@@ -342,10 +496,14 @@ async function main() {
       tryRegisterCurrentProject();
       const onlyOpen = Boolean(flags['open']);
       const catFilter = getFlag(flags, 'cat', 'c')?.trim().toLowerCase();
-      const prioFilter = getFlag(flags, 'prio', 'p')?.trim().toLowerCase();
+      const prioFilter = normalizePriority(getFlag(flags, 'prio', 'p'));
       const typeFilter = getFlag(flags, 'type')?.trim().toLowerCase();
+      const stageFilterRaw = getFlag(flags, 'stage', 's');
+      const stageFilter = requireValidStageFlag(stageFilterRaw);
+      const onlyActionable = Boolean(flags['actionable']);
       const onlyUnanswered = Boolean(flags['unanswered']);
       const onlyAnswered = Boolean(flags['answered']);
+      const blockedByMap = storage.getBlockingQuestionsMap(board);
 
       let tasks = onlyOpen ? board.tasks.filter((t) => !t.done) : board.tasks;
       if (catFilter) {
@@ -354,11 +512,19 @@ async function main() {
         );
         tasks = matchedCat ? tasks.filter((t) => t.categoryId === matchedCat.id) : [];
       }
-      if (prioFilter && ['low', 'normal', 'high'].includes(prioFilter)) {
+      if (prioFilter) {
         tasks = tasks.filter((t) => t.priority === prioFilter);
       }
       if (typeFilter === 'task' || typeFilter === 'question') {
         tasks = tasks.filter((t) => t.type === typeFilter);
+      }
+      if (stageFilter) {
+        tasks = tasks.filter(
+          (t) => t.type === 'task' && (normalizeStage(t.stage) ?? 'inbox') === stageFilter
+        );
+      }
+      if (onlyActionable) {
+        tasks = tasks.filter((t) => storage.isTaskActionable(t, blockedByMap));
       }
       if (onlyUnanswered && !onlyAnswered) {
         tasks = tasks.filter((t) => t.type === 'question' && !(t.answer || '').trim());
@@ -372,21 +538,16 @@ async function main() {
         console.log(
           JSON.stringify({
             categories: board.categories,
-            tasks,
+            tasks: tasks.map((t) => ({
+              ...t,
+              blockedBy: blockedByMap.get(t.id) ?? [],
+            })),
           })
         );
         return;
       }
 
       const catMap = new Map(board.categories.map((c) => [c.id, c.name]));
-      const blockedBy = new Map<string, string[]>();
-      for (const q of board.tasks) {
-        if (!q.done && q.type === 'question' && !(q.answer || '').trim() && q.relatedTaskId) {
-          const list = blockedBy.get(q.relatedTaskId) ?? [];
-          list.push(q.id);
-          blockedBy.set(q.relatedTaskId, list);
-        }
-      }
 
       if (tasks.length === 0) {
         console.log('No active tasks.');
@@ -403,10 +564,16 @@ async function main() {
           console.log(`${status} ${t.id} | ${prio} | ${cat} | ${t.title}${relSuffix}${stateSuffix}`);
         } else {
           const status = t.done ? '[x]' : '[ ]';
-          const blockingIds = blockedBy.get(t.id);
+          const stage = normalizeStage(t.stage) ?? 'inbox';
+          const holdSuffix = t.priority === 'hold' ? ' [ON HOLD]' : '';
+          const blockingIds = blockedByMap.get(t.id);
           const blockedSuffix =
             blockingIds && blockingIds.length > 0 ? ` [BLOCKED by ${blockingIds.join(', ')}]` : '';
-          console.log(`${status} ${t.id} | ${prio} | ${cat} | ${t.title}${blockedSuffix}`);
+          const attachCount = t.attachments?.length ?? 0;
+          const attachSuffix = attachCount > 0 ? ` [${attachCount} attach]` : '';
+          console.log(
+            `${status} ${t.id} | ${prio} | ${stage.padEnd(11)} | ${cat} | ${t.title}${holdSuffix}${blockedSuffix}${attachSuffix}`
+          );
         }
       }
       break;
@@ -421,25 +588,43 @@ async function main() {
         process.exit(1);
       }
       const category = getFlag(flags, 'cat', 'c');
-      const prioRaw = getFlag(flags, 'prio', 'p') || 'normal';
-      const priority = (['low', 'normal', 'high'].includes(prioRaw) ? prioRaw : 'normal') as Priority;
+      const priority = normalizePriority(getFlag(flags, 'prio', 'p')) ?? 'normal';
+      const stage = requireValidStageFlag(getFlag(flags, 'stage', 's'));
       const description = getFlag(flags, 'desc', 'd') || '';
       const by = (getFlag(flags, 'by') === 'agent' ? 'agent' : 'human') as Actor;
       const typeRaw = getFlag(flags, 'type')?.trim().toLowerCase();
       const type: CardType = typeRaw === 'question' ? 'question' : 'task';
       const answer = getFlag(flags, 'answer', 'a');
       const relatedTaskId = getFlag(flags, 'for', 'task', 'related');
+      const files = parseListFlag(multiFlags, true, 'files');
+      const acceptance = parseListFlag(multiFlags, false, 'acceptance');
+      const blastRadius = parseBlastRadiusFlags(flags);
+      const verifyHint = getFlag(flags, 'verify');
+      const reviewNotes = getFlag(flags, 'notes', 'review-notes');
+      const attachPaths = validateAttachmentPaths(cwd, getMultiFlag(multiFlags, 'attach'));
 
-      const task = storage.addTask({
+      let task = storage.addTask({
         title,
         category,
         priority,
+        stage,
         description,
         createdBy: by,
         type,
         answer,
         relatedTaskId,
+        files,
+        acceptance,
+        blastRadius,
+        verifyHint,
+        reviewNotes,
       });
+      for (const resolvedPath of attachPaths) {
+        storage.attachFile(task.id, resolvedPath);
+      }
+      if (attachPaths.length > 0) {
+        task = storage.readBoard().tasks.find((t) => t.id === task.id) ?? task;
+      }
       tryRegisterCurrentProject();
       console.log(JSON.stringify(task));
       break;
@@ -455,8 +640,7 @@ async function main() {
       }
       const description = getFlag(flags, 'desc', 'd', 'context') || '';
       const relatedTaskId = getFlag(flags, 'for', 'task', 'related');
-      const prioRaw = getFlag(flags, 'prio', 'p') || 'normal';
-      const priority = (['low', 'normal', 'high'].includes(prioRaw) ? prioRaw : 'normal') as Priority;
+      const priority = normalizePriority(getFlag(flags, 'prio', 'p')) ?? 'normal';
       const category = getFlag(flags, 'cat', 'c');
       const by = (getFlag(flags, 'by') === 'human' ? 'human' : 'agent') as Actor;
 
@@ -504,29 +688,137 @@ async function main() {
         console.error('Error: Task ID is required (e.g. t-101).');
         process.exit(1);
       }
-      const prioRaw = getFlag(flags, 'prio', 'p');
+      const priority = normalizePriority(getFlag(flags, 'prio', 'p'));
+      const stage = requireValidStageFlag(getFlag(flags, 'stage', 's'));
       const typeRaw = getFlag(flags, 'type')?.trim().toLowerCase();
       const relatedRaw = getFlag(flags, 'for', 'task', 'related');
       const relatedTaskId =
         relatedRaw !== undefined ? (relatedRaw.trim() ? relatedRaw.trim() : null) : undefined;
-      const updated = storage.updateTask(id, {
+      const files = parseListFlag(multiFlags, true, 'files');
+      const acceptance = parseListFlag(multiFlags, false, 'acceptance');
+      const blastRadius = parseBlastRadiusFlags(flags);
+      const verifyHint = getFlag(flags, 'verify');
+      const reviewNotes = getFlag(flags, 'notes', 'review-notes');
+      const attachPaths = validateAttachmentPaths(cwd, getMultiFlag(multiFlags, 'attach'));
+
+      let updated = storage.updateTask(id, {
         title: getFlag(flags, 'title', 't'),
         description: getFlag(flags, 'desc', 'd'),
         category: getFlag(flags, 'cat', 'c'),
-        priority:
-          prioRaw && ['low', 'normal', 'high'].includes(prioRaw)
-            ? (prioRaw as Priority)
-            : undefined,
+        priority,
+        stage,
         type: typeRaw === 'task' || typeRaw === 'question' ? (typeRaw as CardType) : undefined,
         answer: getFlag(flags, 'answer', 'a'),
         relatedTaskId,
+        files,
+        acceptance,
+        blastRadius,
+        verifyHint,
+        reviewNotes,
       });
       if (!updated) {
         console.error(`Task ${id} not found.`);
         process.exit(1);
       }
+      for (const resolvedPath of attachPaths) {
+        storage.attachFile(id, resolvedPath);
+      }
+      if (attachPaths.length > 0) {
+        updated = storage.readBoard().tasks.find((t) => t.id === id) ?? updated;
+      }
       tryRegisterCurrentProject();
       console.log(JSON.stringify(updated));
+      break;
+    }
+
+    case 'triage': {
+      const id = positional[1];
+      if (!id) {
+        console.error(
+          'Error: Task ID is required. Example: cork triage t-101 --files "a.ts,b.ts" --acceptance "npm test"'
+        );
+        process.exit(1);
+      }
+      const files = parseListFlag(multiFlags, true, 'files');
+      const acceptance = parseListFlag(multiFlags, false, 'acceptance');
+      const blastRadius = parseBlastRadiusFlags(flags);
+      const verifyHint = getFlag(flags, 'verify');
+      const description = getFlag(flags, 'desc', 'd');
+
+      let result;
+      try {
+        result = storage.triageTask(id, {
+          description,
+          files,
+          acceptance,
+          blastRadius,
+          verifyHint,
+        });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+      if (!result) {
+        console.error(`Task ${id} not found.`);
+        process.exit(1);
+      }
+      tryRegisterCurrentProject();
+      if (result.blockedBy.length > 0) {
+        console.error(
+          `Task ${id} is blocked by unanswered question(s) (${result.blockedBy.join(', ')}); triage metadata saved, stage kept as "${result.task.stage}".`
+        );
+      }
+      console.log(JSON.stringify(result.task));
+      break;
+    }
+
+    case 'move': {
+      const id = positional[1];
+      const stageRaw = positional[2] ?? getFlag(flags, 'stage', 's');
+      if (!id || !stageRaw) {
+        console.error(
+          `Error: Task ID and stage are required. Valid stages: ${TASK_STAGES.join(', ')}`
+        );
+        process.exit(1);
+      }
+      const stage = requireValidStageFlag(stageRaw)!;
+      let moved;
+      try {
+        moved = storage.moveTaskStage(id, stage);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+      if (!moved) {
+        console.error(`Task ${id} not found.`);
+        process.exit(1);
+      }
+      tryRegisterCurrentProject();
+      console.log(JSON.stringify(moved));
+      break;
+    }
+
+    case 'review': {
+      const id = positional[1];
+      if (!id) {
+        console.error('Error: Task ID is required. Example: cork review t-101 --notes "Fixed"');
+        process.exit(1);
+      }
+      const reviewNotes = getFlag(flags, 'notes', 'review-notes');
+      const verifyHint = getFlag(flags, 'verify');
+      let reviewed;
+      try {
+        reviewed = storage.submitTaskForReview(id, { reviewNotes, verifyHint });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+      if (!reviewed) {
+        console.error(`Task ${id} not found.`);
+        process.exit(1);
+      }
+      tryRegisterCurrentProject();
+      console.log(JSON.stringify(reviewed));
       break;
     }
 
@@ -537,6 +829,25 @@ async function main() {
         process.exit(1);
       }
       const by = (getFlag(flags, 'by') === 'agent' ? 'agent' : 'human') as Actor;
+      const force = Boolean(flags['force']);
+      const existing = storage.readBoard().tasks.find((t) => t.id === id);
+      if (!existing) {
+        console.error(`Task ${id} not found.`);
+        process.exit(1);
+      }
+
+      if (by === 'agent' && existing.type !== 'question' && !force) {
+        const reviewNotes = getFlag(flags, 'notes', 'review-notes');
+        const verifyHint = getFlag(flags, 'verify');
+        const reviewed = storage.submitTaskForReview(id, { reviewNotes, verifyHint });
+        tryRegisterCurrentProject();
+        console.error(
+          `Moved task ${id} to "review" instead of archiving — human sign-off archives tasks (use --force to override, or "cork review ${id} --notes ..." directly).`
+        );
+        console.log(JSON.stringify(reviewed));
+        return;
+      }
+
       const updated = storage.updateTask(id, { done: true });
       if (!updated) {
         console.error(`Task ${id} not found.`);
@@ -876,17 +1187,23 @@ async function main() {
       console.log(`Usage:
   cork [serve] [--port <n>] [--no-open] [--standalone] [--restart]
                                      Start board UI (reuses matching shared server unless --port, --standalone, or --restart)
-  cork list [--json] [--open] [-c <category>] [-p <low|normal|high>] [--type task|question] [--unanswered] [--answered]
+  cork list [--json] [--open] [-c <category>] [-p <hold|low|normal|high>] [--stage <inbox|triaged|ready|in_progress|review>] [--actionable] [--type task|question] [--unanswered] [--answered]
                                      List active tasks and questions
-  cork add "<title>" [-c <category>] [-p low|normal|high] [-d "<details>"] [--type task|question] [--for <id>] [--by agent]
+  cork add "<title>" [-c <category>] [-p hold|low|normal|high] [--stage <stage>] [-d "<details>"] [--files "a.ts,b.ts"] [--acceptance "..."] [--verify "..."] [--attach <file>] [--type task|question] [--for <id>] [--by agent]
                                      Add a new task
-  cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p low|normal|high] [-c <category>] [--by agent]
+  cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state "..."] [--blast-ui "..."] [--blast-lifecycle "..."] [--verify "..."] [--by agent]
+                                     Populate triage metadata and move task to triaged (unless blocked)
+  cork move <id> <inbox|triaged|ready|in_progress|review>
+                                     Move a task to a workflow stage
+  cork review <id> [--notes "..."] [--verify "..."] [--by agent]
+                                     Submit implementation for human verification (moves to review without archiving)
+  cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p hold|low|normal|high] [-c <category>] [--by agent]
                                      Create a question card for human clarification
   cork answer <id> "<answer>"        Record a human answer on a question card
-  cork update <id> [--title ...] [--prio ...] [--cat ...] [--desc ...] [--type ...] [--for ...] [--answer ...]
+  cork update <id> [--title ...] [--prio ...] [--stage ...] [--cat ...] [--desc ...] [--files ...] [--acceptance ...] [--verify ...] [--notes ...] [--attach <file>] [--type ...] [--for ...] [--answer ...]
                                      Update an existing task or question
-  cork done <id> [--keep] [--by agent]
-                                     Mark a task or resolved question done and archive automatically
+  cork done <id> [--keep] [--force] [--by agent]
+                                     Archive task/resolved question (with --by agent on tasks, moves to review unless --force)
   cork archive                       Move all done tasks to ${storage.dirName}/${storage.archiveFilename}
   cork reopen <id>                   Restore task back to active backlog
   cork rm <id>                       Delete task from backlog or archive

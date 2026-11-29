@@ -53,24 +53,64 @@ function renderSidebar() {
   }
 }
 
+function taskMatchesCommonFilters(t, search) {
+  if (filters.questionsOnly && !isQuestion(t)) return false;
+  if (filters.prio !== 'all' && t.priority !== filters.prio) return false;
+  if (filters.actor !== 'all' && t.createdBy !== filters.actor) return false;
+  if (filters.stage && filters.stage !== 'all') {
+    if (isQuestion(t) || getTaskStage(t) !== filters.stage) return false;
+  }
+  if (search) {
+    const hay = [
+      t.title,
+      t.description,
+      t.answer,
+      t.relatedTaskId,
+      t.verifyHint,
+      t.reviewNotes,
+      Array.isArray(t.files) ? t.files.join(' ') : '',
+      Array.isArray(t.acceptance) ? t.acceptance.join(' ') : '',
+      t.id,
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .toLowerCase();
+    if (!hay.includes(search)) return false;
+  }
+  return true;
+}
+
 function getFilteredTasks(catId, search) {
   return state.board.tasks.filter((t) => {
     if (t.categoryId !== catId) return false;
-    if (filters.questionsOnly && !isQuestion(t)) return false;
-    if (filters.prio !== 'all' && t.priority !== filters.prio) return false;
-    if (filters.actor !== 'all' && t.createdBy !== filters.actor) return false;
-    if (
-      search &&
-      !t.title.toLowerCase().includes(search) &&
-      !t.description.toLowerCase().includes(search) &&
-      !(t.answer || '').toLowerCase().includes(search) &&
-      !(t.relatedTaskId || '').toLowerCase().includes(search) &&
-      !t.id.toLowerCase().includes(search)
-    ) {
-      return false;
-    }
-    return true;
+    return taskMatchesCommonFilters(t, search);
   });
+}
+
+function getFilteredTasksByStage(stage, search) {
+  return state.board.tasks.filter((t) => {
+    if (isQuestion(t)) return false;
+    if (getTaskStage(t) !== stage) return false;
+    return taskMatchesCommonFilters(t, search);
+  });
+}
+
+function renderStageBadgeHtml(t) {
+  const stage = getTaskStage(t);
+  if (!stage) return '';
+  return `<span class="badge badge-stage badge-stage-${esc(stage)}">${esc(formatStageLabel(stage))}</span>`;
+}
+
+function renderQuickStageActionsHtml(t, isBlocked) {
+  if (isQuestion(t) || t.done) return '';
+  const stage = getTaskStage(t);
+  if (stage === 'triaged' && !isBlocked) {
+    return `<div class="card-workflow-actions"><button type="button" class="card-quick-btn is-ready" title="Approve spec and move to Ready" onclick="event.stopPropagation(); approveTaskToReady('${esc(t.id)}')">Approve → Ready</button></div>`;
+  }
+  if (stage === 'review') {
+    return `<div class="card-workflow-actions"><button type="button" class="card-quick-btn is-signoff" title="Sign off and archive task" onclick="event.stopPropagation(); signOffAndArchiveTask('${esc(t.id)}')">Sign Off &amp; Archive</button><button type="button" class="card-quick-btn" title="Send back to Ready for agent rework" onclick="event.stopPropagation(); sendBackToReady('${esc(t.id)}')">Send Back → Ready</button></div>`;
+  }
+  return '';
 }
 
 function renderCardRelationChipsHtml(t, links) {
@@ -86,11 +126,9 @@ function renderCardRelationChipsHtml(t, links) {
   const blockingQs = links.blockingByTaskId.get(t.id) || [];
   if (blockingQs.length > 0) {
     const firstQ = blockingQs[0];
-    const label =
-      blockingQs.length === 1
-        ? `Waiting on ${firstQ.id}`
-        : `Waiting on ${blockingQs.length} questions`;
-    return `<button type="button" class="blocked-chip" title="Waiting for clarification on ${esc(firstQ.id)}" onclick="event.stopPropagation(); openLinkedCard('${esc(firstQ.id)}')">${esc(label)}</button>`;
+    const n = blockingQs.length;
+    const label = `Blocked by ${n} ${n === 1 ? 'question' : 'questions'}`;
+    return `<button type="button" class="blocked-chip" title="Waiting on ${esc(firstQ.id)}" onclick="event.stopPropagation(); openLinkedCard('${esc(firstQ.id)}')">${esc(label)}</button>`;
   }
 
   const answeredQs = links.answeredByTaskId.get(t.id) || [];
@@ -116,8 +154,8 @@ function renderQuickComposerHtml(catId, showTrigger) {
   const composerOpen = activeComposer && activeComposer.categoryId === catId;
   if (composerOpen) {
     const placeholder = isQCat
-      ? 'Ask a question... (!high / !low)'
-      : 'Task title... (!high / !low)';
+      ? 'Ask a question... (!high / !low / !hold)'
+      : 'Task title... (!high / !low / !hold)';
     return `<div class="quick-composer">
               <input type="text" id="quick-add-input" placeholder="${placeholder}"
                      value="${esc(activeComposer.draft || '')}"
@@ -125,9 +163,10 @@ function renderQuickComposerHtml(catId, showTrigger) {
                      onkeydown="onQuickAddKeydown(event)" />
               <div class="quick-composer-footer">
                 <div class="prio-mini-group">
-                  <button type="button" class="prio-mini ${activeComposer.priority === 'low' ? 'active-low' : ''}" onclick="setComposerPriority('low')">Low</button>
-                  <button type="button" class="prio-mini ${activeComposer.priority === 'normal' ? 'active-normal' : ''}" onclick="setComposerPriority('normal')">Normal</button>
-                  <button type="button" class="prio-mini ${activeComposer.priority === 'high' ? 'active-high' : ''}" onclick="setComposerPriority('high')">High</button>
+                  <button type="button" class="prio-mini ${activeComposer.priority === 'hold' ? 'active-hold' : ''}" data-composer-prio="hold" title="Hold off — do not implement yet" onclick="setComposerPriority('hold')">On hold</button>
+                  <button type="button" class="prio-mini ${activeComposer.priority === 'low' ? 'active-low' : ''}" data-composer-prio="low" onclick="setComposerPriority('low')">Low</button>
+                  <button type="button" class="prio-mini ${activeComposer.priority === 'normal' ? 'active-normal' : ''}" data-composer-prio="normal" onclick="setComposerPriority('normal')">Normal</button>
+                  <button type="button" class="prio-mini ${activeComposer.priority === 'high' ? 'active-high' : ''}" data-composer-prio="high" onclick="setComposerPriority('high')">High</button>
                 </div>
                 <div style="display:flex; gap:4px;">
                   <button type="button" class="btn" style="padding:3px 7px;font-size:11px;" title="Open full details (Shift+Enter)" onclick="openModalFromComposer()">Details</button>
@@ -190,6 +229,83 @@ function renderSectionHeaderHtml(cat, taskCount, isCollapsed, headerClass, unans
     </div>`;
 }
 
+function renderBoardCardHtml(t, links, catName) {
+  const isLongTitle = t.title.length > 110;
+  const isExpanded = isLongTitle && expandedTitleIds.has(t.id);
+  const qMode = isQuestion(t);
+  const answered = isQuestionAnswered(t);
+  const isBlocked = !qMode && (links.blockingByTaskId.get(t.id)?.length || 0) > 0;
+  const stage = getTaskStage(t);
+  const attachCount = Array.isArray(t.attachments) ? t.attachments.length : 0;
+  const cardClasses = [
+    'card',
+    `prio-${esc(t.priority)}`,
+    t.done ? 'done' : '',
+    qMode ? 'card-question' : '',
+    qMode ? (answered ? 'question-answered' : 'question-unanswered') : '',
+    isBlocked ? 'card-blocked' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const leadControlHtml = qMode
+    ? `<span class="question-status-icon ${answered ? 'answered' : 'unanswered'}"
+             title="${answered ? 'Answered — ready for agent to act & archive' : 'Needs your answer'}"
+             aria-label="${answered ? 'Answered question' : 'Unanswered question'}">
+         ${answered ? CHECK_CIRCLE_SVG : QUESTION_ICON_SVG}
+       </span>`
+    : `<input type="checkbox" class="card-check" aria-label="Complete & archive task"
+              title="Complete & archive task"
+              ${t.done ? 'checked' : ''}
+              onclick="event.stopPropagation(); completeTask('${esc(t.id)}')" />`;
+  const relationChipsHtml = renderCardRelationChipsHtml(t, links);
+  const answerSectionHtml = qMode
+    ? answered
+      ? `<div class="card-answer-preview"><span class="card-answer-label">Answer:</span> ${esc(t.answer)}</div>`
+      : `<div class="card-answer-prompt">Click to answer...</div>`
+    : '';
+  const verifyPreviewHtml =
+    !qMode && stage === 'review' && t.verifyHint
+      ? `<div class="card-verify-preview"><strong>Verify:</strong> ${esc(t.verifyHint)}</div>`
+      : '';
+  const quickActionsHtml = renderQuickStageActionsHtml(t, isBlocked);
+
+  return `
+    <div class="${cardClasses}"
+         data-task-id="${esc(t.id)}"
+         draggable="true"
+         ondragstart="onDragStart(event, '${esc(t.id)}')"
+         ondragend="onDragEnd(event)"
+         onclick="openEditModal('${esc(t.id)}')">
+      <div class="card-top">
+        ${leadControlHtml}
+        <div class="card-title-wrap">
+          <div class="card-title ${isLongTitle && !isExpanded ? 'clamped' : ''}">${esc(t.title)}</div>
+          ${isLongTitle ? `<button type="button" class="title-toggle-btn" onclick="event.stopPropagation(); toggleExpandTitle('${esc(t.id)}')">${isExpanded ? 'Show less' : 'Show more'}</button>` : ''}
+        </div>
+      </div>
+      ${t.description ? `<div class="card-desc">${esc(t.description)}</div>` : ''}
+      ${verifyPreviewHtml}
+      ${answerSectionHtml}
+      <div class="card-meta">
+        <div class="card-meta-left">
+          <button type="button" class="id-chip" title="Copy task ID"
+                  onclick="event.stopPropagation(); copyTaskId('${esc(t.id)}')">${esc(t.id)}</button>
+          ${renderStageBadgeHtml(t)}
+          ${catName ? `<span class="badge badge-cat">${esc(catName)}</span>` : ''}
+          ${relationChipsHtml}
+          ${attachCount > 0 ? `<span class="badge badge-attach" title="${attachCount} attachment(s)">${attachCount} file${attachCount === 1 ? '' : 's'}</span>` : ''}
+          <button type="button" class="badge badge-btn badge-${esc(t.priority)}" title="${t.priority === 'hold' ? 'On hold — do not implement yet (click to cycle)' : 'Click to cycle priority'}"
+                  onclick="event.stopPropagation(); cyclePriority('${esc(t.id)}')">${esc(formatPriorityLabel(t.priority))}</button>
+        </div>
+        <span class="actor-meta">
+          <span class="actor-chip ${t.createdBy === 'agent' ? 'agent' : ''}">${esc(t.createdBy)}</span>
+          <span>${esc(formatRelativeTime(t.updatedAt))}</span>
+        </span>
+      </div>
+      ${quickActionsHtml}
+    </div>`;
+}
+
 function renderKanbanBoard(container, search) {
   const links = getTaskQuestionLinks();
   const bucketsHtml = state.board.categories
@@ -227,72 +343,7 @@ function renderKanbanBoard(container, search) {
       const headerDraggable = editingCategoryId !== cat.id;
 
       const cardsHtml = !isEmpty
-        ? tasks
-            .map((t) => {
-              const isLongTitle = t.title.length > 110;
-              const isExpanded = isLongTitle && expandedTitleIds.has(t.id);
-              const qMode = isQuestion(t);
-              const answered = isQuestionAnswered(t);
-              const isBlocked = !qMode && (links.blockingByTaskId.get(t.id)?.length || 0) > 0;
-              const cardClasses = [
-                'card',
-                `prio-${esc(t.priority)}`,
-                t.done ? 'done' : '',
-                qMode ? 'card-question' : '',
-                qMode ? (answered ? 'question-answered' : 'question-unanswered') : '',
-                isBlocked ? 'card-blocked' : '',
-              ]
-                .filter(Boolean)
-                .join(' ');
-              const leadControlHtml = qMode
-                ? `<span class="question-status-icon ${answered ? 'answered' : 'unanswered'}"
-                         title="${answered ? 'Answered — ready for agent to act & archive' : 'Needs your answer'}"
-                         aria-label="${answered ? 'Answered question' : 'Unanswered question'}">
-                     ${answered ? CHECK_CIRCLE_SVG : QUESTION_ICON_SVG}
-                   </span>`
-                : `<input type="checkbox" class="card-check" aria-label="Complete & archive task"
-                          title="Complete & archive task"
-                          ${t.done ? 'checked' : ''}
-                          onclick="event.stopPropagation(); completeTask('${esc(t.id)}')" />`;
-              const relationChipsHtml = renderCardRelationChipsHtml(t, links);
-              const answerSectionHtml = qMode
-                ? answered
-                  ? `<div class="card-answer-preview"><span class="card-answer-label">Answer:</span> ${esc(t.answer)}</div>`
-                  : `<div class="card-answer-prompt">Click to answer...</div>`
-                : '';
-
-              return `
-                <div class="${cardClasses}"
-                     data-task-id="${esc(t.id)}"
-                     draggable="true"
-                     ondragstart="onDragStart(event, '${esc(t.id)}')"
-                     ondragend="onDragEnd(event)"
-                     onclick="openEditModal('${esc(t.id)}')">
-                  <div class="card-top">
-                    ${leadControlHtml}
-                    <div class="card-title-wrap">
-                      <div class="card-title ${isLongTitle && !isExpanded ? 'clamped' : ''}">${esc(t.title)}</div>
-                      ${isLongTitle ? `<button type="button" class="title-toggle-btn" onclick="event.stopPropagation(); toggleExpandTitle('${esc(t.id)}')">${isExpanded ? 'Show less' : 'Show more'}</button>` : ''}
-                    </div>
-                  </div>
-                  ${t.description ? `<div class="card-desc">${esc(t.description)}</div>` : ''}
-                  ${answerSectionHtml}
-                  <div class="card-meta">
-                    <div class="card-meta-left">
-                      <button type="button" class="id-chip" title="Copy task ID"
-                              onclick="event.stopPropagation(); copyTaskId('${esc(t.id)}')">${esc(t.id)}</button>
-                      ${relationChipsHtml}
-                      <button type="button" class="badge badge-btn badge-${esc(t.priority)}" title="Click to cycle priority"
-                              onclick="event.stopPropagation(); cyclePriority('${esc(t.id)}')">${esc(t.priority)}</button>
-                    </div>
-                    <span class="actor-meta">
-                      <span class="actor-chip ${t.createdBy === 'agent' ? 'agent' : ''}">${esc(t.createdBy)}</span>
-                      <span>${esc(formatRelativeTime(t.updatedAt))}</span>
-                    </span>
-                  </div>
-                </div>`;
-            })
-            .join('')
+        ? tasks.map((t) => renderBoardCardHtml(t, links, '')).join('')
         : `<div class="empty-column">${isQuestionsCategory(cat) ? 'No questions' : 'No tasks'}</div>`;
 
       return `
@@ -331,6 +382,37 @@ function renderKanbanBoard(container, search) {
   container.innerHTML = bucketsHtml + renderAddCategoryInlineHtml('board');
 }
 
+function renderPipelineView(container, search) {
+  const links = getTaskQuestionLinks();
+  const catMap = new Map(state.board.categories.map((c) => [c.id, c.name]));
+
+  const colsHtml = TASK_STAGES.map((stage) => {
+    const tasks = getFilteredTasksByStage(stage, search);
+    const isEmpty = tasks.length === 0;
+    const cardsHtml = !isEmpty
+      ? tasks.map((t) => renderBoardCardHtml(t, links, catMap.get(t.categoryId) || '')).join('')
+      : `<div class="empty-column">No ${esc(formatStageLabel(stage).toLowerCase())} tasks</div>`;
+
+    return `
+      <div class="bucket pipeline-bucket ${isEmpty ? 'bucket-empty' : ''}" data-stage="${esc(stage)}">
+        <div class="bucket-header pipeline-header">
+          <div class="bucket-title">${esc(formatStageLabel(stage))}</div>
+          <span class="bucket-count">${tasks.length}</span>
+        </div>
+        <div class="task-list-wrap">
+          <div class="task-list ${isEmpty ? 'is-empty' : ''}"
+               ondragover="onDragOverList(event)"
+               ondragleave="onDragLeaveList(event)"
+               ondrop="onDropTaskOnStage(event, '${esc(stage)}')">
+            ${cardsHtml}
+          </div>
+        </div>
+      </div>`;
+  }).join('');
+
+  container.innerHTML = colsHtml;
+}
+
 function renderListView(container, search) {
   const links = getTaskQuestionLinks();
   const groupsHtml = state.board.categories
@@ -346,7 +428,9 @@ function renderListView(container, search) {
               .map((t) => {
                 const qMode = isQuestion(t);
                 const answered = isQuestionAnswered(t);
-                const isBlocked = !qMode && (links.blockingByTaskId.get(t.id)?.length || 0) > 0;
+                const blockingQs = !qMode ? links.blockingByTaskId.get(t.id) || [] : [];
+                const isBlocked = blockingQs.length > 0;
+                const stage = getTaskStage(t);
                 const rowClasses = [
                   'list-row',
                   `prio-${esc(t.priority)}`,
@@ -393,9 +477,11 @@ function renderListView(container, search) {
                   ${subtitleHtml}
                 </div>
                 <div class="list-row-meta">
+                  ${renderStageBadgeHtml(t)}
                   ${relationChipsHtml}
-                  <button type="button" class="badge badge-btn badge-${esc(t.priority)}" title="Click to cycle priority"
-                          onclick="event.stopPropagation(); cyclePriority('${esc(t.id)}')">${esc(t.priority)}</button>
+                  ${renderQuickStageActionsHtml(t, isBlocked)}
+                  <button type="button" class="badge badge-btn badge-${esc(t.priority)}" title="${t.priority === 'hold' ? 'On hold — do not implement yet (click to cycle)' : 'Click to cycle priority'}"
+                          onclick="event.stopPropagation(); cyclePriority('${esc(t.id)}')">${esc(formatPriorityLabel(t.priority))}</button>
                   <span class="actor-chip ${t.createdBy === 'agent' ? 'agent' : ''}">${esc(t.createdBy)}</span>
                   <span class="actor-meta">${esc(formatRelativeTime(t.updatedAt))}</span>
                 </div>
@@ -443,7 +529,9 @@ function renderTilesView(container, search) {
               .map((t) => {
                 const qMode = isQuestion(t);
                 const answered = isQuestionAnswered(t);
-                const isBlocked = !qMode && (links.blockingByTaskId.get(t.id)?.length || 0) > 0;
+                const blockingQs = !qMode ? links.blockingByTaskId.get(t.id) || [] : [];
+                const isBlocked = blockingQs.length > 0;
+                const stage = getTaskStage(t);
                 const tileClasses = [
                   'tile',
                   `prio-${esc(t.priority)}`,
@@ -466,8 +554,12 @@ function renderTilesView(container, search) {
                 const statusBadgeHtml = qMode
                   ? `<span class="tile-q-badge ${answered ? 'answered' : 'unanswered'}">${answered ? 'Answered' : 'Needs answer'}</span>`
                   : isBlocked
-                    ? `<span class="tile-blocked-badge" title="Waiting for answer">Waiting</span>`
-                    : '';
+                    ? `<span class="tile-blocked-badge" title="Waiting on ${esc(blockingQs[0].id)}">Blocked (${blockingQs.length})</span>`
+                    : t.priority === 'hold'
+                      ? `<span class="tile-hold-badge" title="On hold — do not implement yet">On hold</span>`
+                      : stage && stage !== 'inbox'
+                        ? `<span class="badge badge-stage badge-stage-${esc(stage)}">${esc(formatStageLabel(stage))}</span>`
+                        : '';
 
                 return `
               <div class="${tileClasses}"
@@ -558,8 +650,26 @@ function renderBoard() {
       unansweredCount > 0 ? `${unansweredCount} needs answer` : 'Questions';
   }
 
+  const stageCounts = Object.create(null);
+  for (const t of state.board.tasks || []) {
+    if (t.done || isQuestion(t)) continue;
+    const st = getTaskStage(t) || 'inbox';
+    stageCounts[st] = (stageCounts[st] || 0) + 1;
+  }
+  document.querySelectorAll('#stage-filter-group [data-stage]').forEach((btn) => {
+    const st = btn.dataset.stage;
+    if (st && st !== 'all') {
+      const cnt = stageCounts[st] || 0;
+      const label = formatStageLabel(st);
+      btn.textContent = cnt > 0 ? `${label} (${cnt})` : label;
+    }
+    btn.classList.toggle('active', st === (filters.stage || 'all'));
+  });
+
   container.className = `view-${activeView}`;
-  if (activeView === 'list') {
+  if (activeView === 'pipeline') {
+    renderPipelineView(container, search);
+  } else if (activeView === 'list') {
     renderListView(container, search);
   } else if (activeView === 'tiles') {
     renderTilesView(container, search);
@@ -645,7 +755,7 @@ function renderArchive() {
           ${isQ && t.answer ? `<div class="archive-answer"><strong>Answer:</strong> ${esc(t.answer)}</div>` : ''}
         </td>
         <td>${esc(t.categoryName)}</td>
-        <td><span class="badge badge-${esc(t.priority)}">${esc(t.priority)}</span></td>
+        <td><span class="badge badge-${esc(t.priority)}">${esc(formatPriorityLabel(t.priority))}</span></td>
         <td><span class="actor-chip ${t.completedBy === 'agent' ? 'agent' : ''}">${esc(t.completedBy)}</span></td>
         <td style="color:var(--muted);white-space:nowrap;">${esc((t.completedAt || '').slice(0, 10))}</td>
         <td class="archive-actions-cell">
@@ -693,8 +803,9 @@ function renderTilePopoverContent(task) {
     <div class="tile-popover-head">
       <div class="tile-popover-badges">
         <button type="button" class="id-chip" title="Copy task ID" onclick="copyTaskId('${esc(task.id)}')">${esc(task.id)}</button>
+        ${renderStageBadgeHtml(task)}
         ${relationChipsHtml}
-        <button type="button" class="badge badge-btn badge-${esc(task.priority)}" title="Click to cycle priority" onclick="cyclePriority('${esc(task.id)}')">${esc(task.priority)}</button>
+        <button type="button" class="badge badge-btn badge-${esc(task.priority)}" title="${task.priority === 'hold' ? 'On hold — do not implement yet (click to cycle)' : 'Click to cycle priority'}" onclick="cyclePriority('${esc(task.id)}')">${esc(formatPriorityLabel(task.priority))}</button>
         ${cat ? `<span class="tile-popover-cat">${esc(cat.name)}</span>` : ''}
       </div>
       <span class="actor-meta">

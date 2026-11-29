@@ -6,6 +6,28 @@
 
 ---
 
+## Contents
+
+- [Screenshots](#screenshots)
+- [Key Features](#key-features)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [CLI Reference](#cli-reference)
+- [Mobile App and Sync](#mobile-app-and-sync)
+  - [How Sync Works](#how-sync-works)
+  - [Choosing a Sync Method](#choosing-a-sync-method)
+  - [Option 1: GitHub Gist (Recommended)](#option-1-github-gist-recommended)
+  - [Connecting Your Phone](#connecting-your-phone)
+  - [Other Sync Options](#other-sync-options)
+    - [Option 2: Tailscale and Built-in Relay](#option-2-tailscale-and-built-in-relay)
+    - [Option 3: Docker](#option-3-docker)
+    - [Option 4: Cloudflare Workers](#option-4-cloudflare-workers)
+- [Keyboard Shortcuts (Web UI)](#keyboard-shortcuts-web-ui)
+- [Storage Layout](#storage-layout)
+- [License](#license)
+
+---
+
 ## Screenshots
 
 ### Board View & Multi-Project Sidebar
@@ -29,7 +51,8 @@ Bird's-eye grid view with priority accents, description/agent indicators, and a 
 
 - **Local-first `.cork/` storage:** Active tasks live in `.cork/backlog.jsonc` (with self-documenting CLI hints); completed tasks archive to `.cork/archive.json` so neither humans nor agents burn context on history.
 - **Instant complete-to-archive:** Checking off a task in the UI (or running `cork done <id>`) moves it out of `.cork/backlog.jsonc` immediately with one-click **Undo**, keeping the active backlog lean and token costs low for coding agents even across large task histories.
-- **Three switchable views (`Board` · `List` · `Tiles`):** Press `V` or use the toolbar toggle. Fluid columns automatically fill available space and switch to a responsive card grid when wide; columns can be collapsed or reordered via drag-and-drop.
+- **Three switchable views (`Board` · `Pipeline` · `List` · `Tiles`):** Press `V` or use the toolbar toggle. Fluid columns automatically fill available space and switch to a responsive card grid when wide; `Pipeline` groups tasks across workflow stages (`Inbox` → `Triaged` → `Ready` → `In Progress` → `Review`) with drag-and-drop and one-click **Approve → Ready** and **Sign Off & Archive** actions.
+- **Structured Triage, Sign-Off Gate & Attachments (`.cork/attachments/`):** Separate raw capture (`inbox`), read-only agent triage (`cork triage`, pinning `files`, `acceptance`, `blastRadius`, and `verifyHint`), human approval (`ready`), and human playtest sign-off (`cork review`, plus `--by agent` guard on `cork done`). Attach logs or runtime JSON snapshots via `--attach` or `POST /api/tasks/:id/attachments` without bloating `.cork/backlog.jsonc`.
 - **Single shared server & project switcher:** Running `cork` in additional repositories automatically registers them in `~/.cork/projects.json`, reuses the active local server, and opens the board in the collapsible **Projects** sidebar (`[`). Pass `--standalone` or `--port <n>` when you want an isolated instance.
 - **One-click Agent Setup:** Inject or update tailored `cork` workflow instructions into `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, or a custom markdown file directly from the UI (**Agent setup** button) or via `cork init-agent`.
 - **Agent Questions & Clarifications:** Coding agents can post question cards in the **Questions** column (`cork ask ... --for <taskId> --by agent`) when a task needs human clarification, hold off on blocked tasks while continuing unblocked work, and resume once you reply in the UI or via `cork answer`.
@@ -86,19 +109,25 @@ npm link
 ## CLI Reference
 
 ```text
-cork [serve] [--port <n>] [--no-open] [--standalone]
-                                   Start board UI (reuses shared server unless --port or --standalone)
-cork list [--json] [--open] [-c <category>] [-p <low|normal|high>] [--type task|question] [--unanswered] [--answered]
+cork [serve] [--port <n>] [--no-open] [--standalone] [--restart]
+                                   Start board UI (reuses matching shared server unless --port, --standalone, or --restart)
+cork list [--json] [--open] [-c <category>] [-p <hold|low|normal|high>] [--stage <inbox|triaged|ready|in_progress|review>] [--actionable] [--type task|question] [--unanswered] [--answered]
                                    List active tasks and questions
-cork add "<title>" [-c <category>] [-p low|normal|high] [-d "<details>"] [--type task|question] [--for <id>] [--by agent]
+cork add "<title>" [-c <category>] [-p hold|low|normal|high] [--stage <stage>] [-d "<details>"] [--files "a.ts,b.ts"] [--acceptance "..."] [--verify "..."] [--attach <file>] [--type task|question] [--for <id>] [--by agent]
                                    Add a new task
-cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p low|normal|high] [-c <category>] [--by agent]
+cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state "..."] [--blast-ui "..."] [--blast-lifecycle "..."] [--verify "..."] [--by agent]
+                                   Populate triage metadata and move task to triaged (unless blocked)
+cork move <id> <inbox|triaged|ready|in_progress|review>
+                                   Move a task to a workflow stage
+cork review <id> [--notes "..."] [--verify "..."] [--by agent]
+                                   Submit implementation for human verification (moves to review without archiving)
+cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p hold|low|normal|high] [-c <category>] [--by agent]
                                    Create a question card for human clarification
 cork answer <id> "<answer>"        Record a human answer on a question card
-cork update <id> [--title ...] [--prio ...] [--cat ...] [--desc ...] [--type ...] [--for ...] [--answer ...]
+cork update <id> [--title ...] [--prio ...] [--stage ...] [--cat ...] [--desc ...] [--files ...] [--acceptance ...] [--verify ...] [--notes ...] [--attach <file>] [--type ...] [--for ...] [--answer ...]
                                    Update an existing task or question
-cork done <id> [--keep] [--by agent]
-                                   Mark a task or resolved question done and archive automatically
+cork done <id> [--keep] [--force] [--by agent]
+                                   Archive task/resolved question (with --by agent on tasks, moves to review unless --force)
 cork archive                       Move all done tasks to .cork/archive.json
 cork reopen <id>                   Restore task back to active backlog
 cork rm <id>                       Delete task from backlog or archive
@@ -108,8 +137,8 @@ cork init-agent [file] [--update]  Add or update cork instructions for coding ag
 cork relay [--port <n>] [--host <addr>] [--data <dir>] [--token <secret>] [--public-url <url>]
                                    Start self-hosted Mobile PWA & sync relay server
 cork sync wizard                   Interactive guided mobile sync setup + QR code
-cork sync setup --github --token <token> [--gist <id>] [--pwa-url <url>] [--no-auto-sync]
-                                   Configure zero-server sync via private GitHub Gist
+cork sync setup --github --token <token> [--gist <id>] [--key <e2eKey>] [--pwa-url <url>] [--no-auto-sync]
+                                   Configure zero-server E2E encrypted sync via GitHub Gist
 cork sync setup --url <url> --token <token> [--no-auto-sync]
                                    Configure connection to a cork relay server
 cork sync qr [--json]              Show mobile pairing link & QR code
@@ -122,54 +151,124 @@ cork push [--all] [--json]         Alias for cork sync --push-only
 
 ---
 
-## Mobile App (Android APK & PWA) & Sync
+## Mobile App and Sync
 
-Browse all registered projects, add tasks, and **answer agent questions** on your phone even when your workstation is powered off. Your local `.cork/backlog.jsonc` stays the single source of truth; the sync backend only mirrors board snapshots and queues atomic mobile operations (`ADD_TASK`, `UPDATE_TASK`, `COMPLETE_TASK`, `DELETE_TASK`) until your computer pulls and acknowledges them.
+View all your projects, add tasks, create columns, filter questions, and **answer your coding agent's questions** from your phone — even when your computer is asleep or turned off.
 
-- **Android APK (`cork-android.apk`):** Built automatically by [`.github/workflows/android-apk.yml`](.github/workflows/android-apk.yml) and attached to GitHub Releases via [`.github/workflows/release.yml`](.github/workflows/release.yml). Includes a built-in **Scan QR Code** camera scanner (no GitHub Pages required — see [`mobile-app/README.md`](mobile-app/README.md)).
-- **PWA (Android Chrome & iOS Safari):** Scan the pairing QR code with your phone camera, open in Chrome/Safari, and tap **Install App** / **Add to Home Screen**.
+### How Sync Works
 
-Click **Mobile sync** in the desktop web UI header (or run `cork sync wizard`) for a step-by-step guided setup with exact links, local QR code generation, and Android/iOS install instructions.
+Your computer always keeps the real board files (`.cork/backlog.jsonc`). Because your phone cannot connect directly to a turned-off computer, `cork` uses a small sync bridge between the two:
 
-### Option 1: GitHub Gist + Android APK / GitHub Pages (Recommended — Zero Server, E2E Encrypted)
+1. Your computer uploads a copy of your boards to your chosen sync method.
+2. Your phone reads those boards and sends back any edits or answers you make (or saves them offline until you have a signal).
+3. The next time `cork` runs on your computer, it automatically pulls your phone's changes into `.cork/backlog.jsonc` and refreshes your phone with the latest boards.
 
-Works on Android and iOS with no server to run and works even when your computer is turned off. All board snapshots and mobile operations are **end-to-end encrypted (`AES-256-GCM`)** on your device before being written to your secret GitHub Gist, so neither GitHub nor anyone with the URL can read your tasks without the pairing key.
+### Choosing a Sync Method
 
-1. Create a GitHub token with the `gist` scope (or click **Mobile sync** → **GitHub Gist** in the web UI for a pre-filled 1-click link).
-2. Run the setup (or complete the web UI wizard):
+Pick whichever option matches how you like to host things:
 
-   ```bash
-   cork sync setup --github --token <GITHUB_TOKEN>
-   cork sync --all
-   ```
+| Sync Method | What it uses | Works when PC is off? | Best for |
+| --- | --- | --- | --- |
+| **[GitHub Gist](#option-1-github-gist-recommended)** *(Recommended)* | One private, encrypted file on your own GitHub account | Yes | **Most people.** Free, no server to set up, takes ~2 minutes. |
+| **[Tailscale and Built-in Relay](#option-2-tailscale-and-built-in-relay)** | An always-on PC, Raspberry Pi, or NAS on your private Tailscale network | Yes *(while that host is on)* | Keeping everything on your own hardware with no third-party cloud storage. |
+| **[Docker](#option-3-docker)** | A Docker container on your home server or VPS | Yes | People who already run Docker services. |
+| **[Cloudflare Workers](#option-4-cloudflare-workers)** | Cloudflare's free serverless hosting + database | Yes | Running your own free cloud relay without using GitHub. |
 
-3. Scan the printed QR code using the **Scan QR Code** button inside the Android app (`cork-android.apk`), or scan with your phone camera to install the PWA (**Install App** on Android Chrome / **Share → Add to Home Screen** on iOS Safari). The QR link carries the E2E decryption key in its URL `#fragment`.
+> **Not sure which to choose?** Start with **GitHub Gist**. There is no server to maintain, it works on both Android and iPhone, and your tasks are **end-to-end encrypted (`AES-256-GCM`) on your device** before uploading — so even GitHub cannot read them.
 
-### Option 2: Built-in Self-Hosted Relay + Tailscale (Private & Direct)
+### Option 1: GitHub Gist (Recommended)
 
-1. Start the built-in relay on an always-on machine (Raspberry Pi, NAS, home server) and expose it over HTTPS with Tailscale Serve (required for installing the PWA on iOS/Android, with zero open internet ports):
+All you need is a free GitHub account. The easiest way is through the built-in setup wizard in the web UI:
+
+1. Open `cork` on your computer and click **Mobile sync** in the top-right corner.
+2. Click **GitHub Gist (No Server Needed)**.
+3. Click **Create Classic Token (pre-filled)**. GitHub opens with the single required permission (`gist`) already checked — scroll down, click **Generate token**, and copy it.
+4. Paste the token back into `cork` and click **Verify & Push Projects**.
+
+`cork` automatically creates one secret Gist on your GitHub account, encrypts and uploads all your registered boards, enables auto-sync, and displays a **QR code**. Next, follow [Connecting Your Phone](#connecting-your-phone) below.
+
+<details>
+<summary>Prefer the command line? (CLI alternative)</summary>
+
+Run the interactive guided setup:
+
+```bash
+cork sync wizard
+```
+
+Or pass your GitHub token directly:
+
+```bash
+cork sync setup --github --token <GITHUB_TOKEN>
+cork sync --all
+```
+
+You can show your QR code again anytime by clicking **Mobile sync** in the web UI or running `cork sync qr`.
+
+</details>
+
+> **Connecting a second computer later?** Open **Mobile sync** on your first computer, click **Copy Pairing Link**, and paste that link into the token box on the second computer — it transfers the Gist ID and encryption key automatically.
+
+### Connecting Your Phone
+
+Once your computer displays the QR code, choose how you want to use `cork` on your phone:
+
+- **Android App (Recommended on Android):**
+  1. On your phone, open [GitHub Releases](https://github.com/P4ckP4ck/cork/releases) and download `cork-android.apk` from the latest release.
+  2. Tap the downloaded file to install it (allow "Install unknown apps" if Android asks).
+  3. Open **cork**, tap **Scan QR Code**, and point your camera at the QR code on your computer screen.
+- **Web App / Home Screen (iPhone, or Android without an APK):**
+  1. Point your phone's regular camera at the QR code on your computer and open the link (**Safari** on iPhone, **Chrome** on Android).
+  2. Add it to your home screen so it opens like a regular app:
+     - **iPhone (Safari):** Tap **Share** (`□↑`) → **Add to Home Screen**.
+     - **Android (Chrome):** Tap **Install App** (or open the `⋮` menu → **Add to Home screen**).
+
+> **Why scan the QR code?** It copies your sync settings (and, for GitHub Gist, your private decryption key) directly from your screen to your phone so you don't have to type keys by hand.
+
+> **Day-to-day syncing:** With **Auto-sync** enabled (on by default), your computer pulls phone edits and pushes updates automatically while `cork` is open. You can also click **Sync now** in the web UI header anytime, or run `cork sync` if you only use the CLI without opening the web UI.
+
+*For developers building the Android APK from source, see [`mobile-app/README.md`](mobile-app/README.md).*
+
+### Other Sync Options
+
+If you prefer to run your own sync relay (a lightweight server that stays online to hold updates while your main laptop is off), use one of the options below.
+
+#### Option 2: Tailscale and Built-in Relay
+
+[Tailscale](https://tailscale.com/download) creates a private, encrypted network between your own devices without opening any ports to the public internet. Run `cork`'s built-in relay on an always-on machine (such as a Raspberry Pi, NAS, or home server) so your phone can sync directly over your private Tailscale network.
+
+**Before you start:** Install Tailscale on both the always-on machine and your phone, and enable **MagicDNS** and **HTTPS** in your [Tailscale DNS settings](https://login.tailscale.com/admin/dns). *(Tip: clicking **Mobile sync** → **Tailscale + Built-in Relay** in the web UI detects Tailscale automatically and guides you through each step.)*
+
+1. On your always-on machine, start the relay and expose it over private Tailscale HTTPS:
 
    ```bash
    cork relay --port 4180 --public-url https://your-machine.your-tailnet.ts.net
    tailscale serve --bg 4180
    ```
 
-2. Pair your workstation using the printed setup command:
+2. Connect your computer using the URL and token printed by `cork relay` (in the **Mobile sync** web UI wizard or via CLI):
 
    ```bash
    cork sync setup --url https://your-machine.your-tailnet.ts.net --token <TOKEN>
    cork sync --all
    ```
 
-3. Scan the printed QR code or open the `#pair=...` URL on your phone and tap **Add to Home Screen** (or **Install App**).
+3. Scan the QR code on your phone (see [Connecting Your Phone](#connecting-your-phone)).
 
-### Option 3: Docker
+#### Option 3: Docker
 
-Use [`deploy/docker/docker-compose.yml`](deploy/docker/docker-compose.yml) to run `cork relay` in a container with persistent volume storage at `/data`.
+If you already run Docker on a home server or VPS, you can host the built-in `cork relay` in a container with persistent storage at `/data`:
 
-### Option 4: Serverless (Cloudflare Workers + D1)
+1. Start the relay using [`deploy/docker/docker-compose.yml`](deploy/docker/docker-compose.yml) and expose it over HTTPS (for example via Tailscale Serve or a reverse proxy).
+2. Connect your computer via **Mobile sync** → **Cloudflare Workers / Docker / Existing Relay** (or `cork sync setup --url <HTTPS_URL> --token <TOKEN>` + `cork sync --all`).
+3. Scan the QR code on your phone (see [Connecting Your Phone](#connecting-your-phone)).
 
-For zero server maintenance on Cloudflare's free tier, see [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md).
+#### Option 4: Cloudflare Workers
+
+Deploy your own serverless relay on Cloudflare's free tier (Cloudflare Workers + D1) with no home server to keep running and no GitHub Gist required:
+
+1. Follow the step-by-step setup in [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md) (or expand the built-in Cloudflare guide inside **Mobile sync** → **Cloudflare Workers / Docker / Existing Relay**).
+2. Connect your computer with the Worker URL and secret token, then scan the QR code on your phone (see [Connecting Your Phone](#connecting-your-phone)).
 
 ---
 
@@ -177,7 +276,7 @@ For zero server maintenance on Cloudflare's free tier, see [`deploy/cloudflare/R
 
 | Key | Action |
 | --- | --- |
-| `N` / `C` | Quick-add task in first column (supports inline `!high` / `!low`, `Shift+Enter` for full modal) |
+| `N` / `C` | Quick-add task in first column (supports inline `!high` / `!low` / `!hold`, `Shift+Enter` for full modal) |
 | `/` or `Ctrl+K` | Focus search |
 | `V` | Cycle view (`Board` / `List` / `Tiles`) |
 | `[` | Toggle Projects sidebar |

@@ -18,6 +18,8 @@
   --normal-bg: rgba(37, 99, 235, 0.1);
   --low: #059669;
   --low-bg: rgba(5, 150, 105, 0.1);
+  --hold: #475569;
+  --hold-bg: rgba(71, 85, 105, 0.12);
   --amber: #d97706;
   --amber-bg: rgba(217, 119, 6, 0.12);
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
@@ -51,6 +53,8 @@
   --normal-bg: rgba(96, 165, 250, 0.14);
   --low: #34d399;
   --low-bg: rgba(52, 211, 153, 0.14);
+  --hold: #94a3b8;
+  --hold-bg: rgba(148, 163, 184, 0.16);
   --amber: #fbbf24;
   --amber-bg: rgba(251, 191, 36, 0.14);
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
@@ -787,9 +791,19 @@ input:focus, select:focus, textarea:focus {
 .badge-high { background: var(--high-bg); color: var(--high); }
 .badge-normal { background: var(--normal-bg); color: var(--normal); }
 .badge-low { background: var(--low-bg); color: var(--low); }
+.badge-hold { background: var(--hold-bg); color: var(--hold); }
 .badge-unanswered { background: var(--amber-bg); color: var(--amber); }
 .badge-answered { background: var(--low-bg); color: var(--low); }
 .badge-question-archive { background: var(--amber-bg); color: var(--amber); }
+
+.badge-stage { font-size: 10px; }
+.badge-stage-inbox { background: var(--column); color: var(--muted); }
+.badge-stage-triaged { background: var(--accent-soft); color: var(--accent); }
+.badge-stage-ready { background: var(--low-bg); color: var(--low); }
+.badge-stage-in_progress { background: var(--normal-bg); color: var(--normal); }
+.badge-stage-review { background: var(--amber-bg); color: var(--amber); }
+.badge-cat { background: var(--column); color: var(--text-secondary); }
+.badge-attach { background: var(--column); color: var(--text-secondary); }
 
 .actor-meta {
   color: var(--muted);

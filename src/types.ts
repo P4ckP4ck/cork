@@ -1,6 +1,20 @@
-export type Priority = 'low' | 'normal' | 'high';
+export type Priority = 'hold' | 'low' | 'normal' | 'high';
 export type Actor = 'human' | 'agent';
 export type CardType = 'task' | 'question';
+export type TaskStage = 'inbox' | 'triaged' | 'ready' | 'in_progress' | 'review';
+
+export interface TaskBlastRadius {
+  state?: string;
+  ui?: string;
+  lifecycle?: string;
+}
+
+export interface TaskAttachment {
+  name: string;
+  path: string;
+  mime?: string;
+  summary?: string;
+}
 
 export interface Category {
   id: string;
@@ -17,6 +31,13 @@ export interface Task {
   answer?: string;
   relatedTaskId?: string;
   priority: Priority;
+  stage?: TaskStage;
+  files?: string[];
+  acceptance?: string[];
+  blastRadius?: TaskBlastRadius;
+  verifyHint?: string;
+  reviewNotes?: string;
+  attachments?: TaskAttachment[];
   done: boolean;
   createdBy: Actor;
   updatedAt: string;
@@ -39,6 +60,13 @@ export interface ArchivedTask {
   answer?: string;
   relatedTaskId?: string;
   priority: Priority;
+  stage?: TaskStage;
+  files?: string[];
+  acceptance?: string[];
+  blastRadius?: TaskBlastRadius;
+  verifyHint?: string;
+  reviewNotes?: string;
+  attachments?: TaskAttachment[];
   createdBy: Actor;
   completedBy: Actor;
   completedAt: string;
@@ -109,9 +137,15 @@ export interface AddTaskOpPayload {
   categoryId?: string;
   categoryName?: string;
   priority?: Priority;
+  stage?: TaskStage;
   description?: string;
   answer?: string;
   relatedTaskId?: string;
+  files?: string[];
+  acceptance?: string[];
+  blastRadius?: TaskBlastRadius;
+  verifyHint?: string;
+  reviewNotes?: string;
 }
 
 export interface UpdateTaskOpPayload {
@@ -119,12 +153,18 @@ export interface UpdateTaskOpPayload {
   title?: string;
   description?: string;
   priority?: Priority;
+  stage?: TaskStage;
   categoryId?: string;
   categoryName?: string;
   done?: boolean;
   type?: CardType;
   answer?: string;
   relatedTaskId?: string | null;
+  files?: string[] | null;
+  acceptance?: string[] | null;
+  blastRadius?: TaskBlastRadius | null;
+  verifyHint?: string | null;
+  reviewNotes?: string | null;
 }
 
 export interface CompleteTaskOpPayload {

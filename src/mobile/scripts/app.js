@@ -13,6 +13,7 @@
   let searchQuery = '';
   let hubQuestionsOnly = false;
   let projectQuestionsOnly = false;
+  let projectStageFilter = 'all';
   let isSyncing = false;
   let isOnline = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
   let syncError = '';
@@ -78,6 +79,39 @@
     return /iPad|iPhone|iPod/.test(ua) && !(typeof window !== 'undefined' && window.MSStream);
   }
 
+  const STAGE_ORDER = ['inbox', 'triaged', 'ready', 'in_progress', 'review'];
+  const STAGE_LABELS = {
+    inbox: 'Inbox',
+    triaged: 'Triaged',
+    ready: 'Ready',
+    in_progress: 'In Progress',
+    review: 'Review',
+  };
+
+  function formatPriorityLabel(prio) {
+    return prio === 'hold' ? 'on hold' : prio || 'normal';
+  }
+
+  function formatStageLabel(stage) {
+    return STAGE_LABELS[stage] || 'Inbox';
+  }
+
+  function getTaskStage(task) {
+    if (!task || task.type === 'question') return null;
+    return normalizeStageValue(task.stage) || 'inbox';
+  }
+
+  function parseLines(raw) {
+    return String(raw || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function formatLines(arr) {
+    return Array.isArray(arr) ? arr.join('\n') : '';
+  }
+
   function isQuestionsCategoryObj(cat) {
     if (!cat) return false;
     const id = String(cat.id || '').toLowerCase();
@@ -116,15 +150,15 @@
     return mergedProjects.find((p) => p.projectId === activeProjectId) || null;
   }
 
-  function getBlockedTaskIds(project) {
+  function getBlockedQuestionCounts(project) {
     const tasks = (project && project.board && project.board.tasks) || [];
-    const blocked = new Set();
+    const counts = new Map();
     for (const t of tasks) {
       if (!t.done && t.type === 'question' && !(t.answer || '').trim() && t.relatedTaskId) {
-        blocked.add(t.relatedTaskId);
+        counts.set(t.relatedTaskId, (counts.get(t.relatedTaskId) || 0) + 1);
       }
     }
-    return blocked;
+    return counts;
   }
 
   function showToast(message, actionLabel, actionHandler, durationMs) {
@@ -300,6 +334,10 @@
 
   function openEditSheetForTask(pid, task) {
     const isQ = task.type === 'question';
+    const stage = isQ ? 'inbox' : getTaskStage(task) || 'inbox';
+    const blast = task.blastRadius || {};
+    const filesText = formatLines(task.files);
+    const acceptanceText = formatLines(task.acceptance);
     activeSheet = {
       kind: 'edit',
       projectId: pid,
@@ -308,20 +346,54 @@
       originalDescription: task.description || '',
       originalCategoryId: task.categoryId,
       originalPriority: task.priority || 'normal',
+      originalStage: stage,
       originalType: isQ ? 'question' : 'task',
       originalAnswer: task.answer || '',
       originalRelatedTaskId: task.relatedTaskId || '',
+      originalFilesText: filesText,
+      originalAcceptanceText: acceptanceText,
+      originalBlastState: blast.state || '',
+      originalBlastUi: blast.ui || '',
+      originalBlastLifecycle: blast.lifecycle || '',
+      originalVerifyHint: task.verifyHint || '',
+      originalReviewNotes: task.reviewNotes || '',
       title: task.title,
       description: task.description || '',
       categoryId: task.categoryId,
       priority: task.priority || 'normal',
+      stage,
       type: isQ ? 'question' : 'task',
       answer: task.answer || '',
       relatedTaskId: task.relatedTaskId || '',
+      filesText,
+      acceptanceText,
+      blastState: blast.state || '',
+      blastUi: blast.ui || '',
+      blastLifecycle: blast.lifecycle || '',
+      verifyHint: task.verifyHint || '',
+      reviewNotes: task.reviewNotes || '',
+      attachments: Array.isArray(task.attachments) ? task.attachments : [],
       confirmDelete: false,
       autoFocusAnswer: isQ && !(task.answer || '').trim(),
     };
     renderSheet();
+  }
+
+  function queueStageUpdate(pid, taskId, nextStage, toastMsg) {
+    const op = {
+      opId: generateOpId(),
+      projectId: pid,
+      type: 'UPDATE_TASK',
+      createdAt: new Date().toISOString(),
+      payload: {
+        taskId,
+        stage: nextStage,
+      },
+    };
+    void enqueueOp(op);
+    if (toastMsg) {
+      showToast(toastMsg, null, null, 2400);
+    }
   }
 
   /* Rendering */
@@ -423,10 +495,13 @@
       '</div>';
   }
 
-  function renderTaskCardHtml(projectId, task, projectLabel, isBlocked) {
+  function renderTaskCardHtml(projectId, task, projectLabel, blockedCount) {
     const prio = task.priority || 'normal';
     const isQ = task.type === 'question';
     const isAnswered = isQ && Boolean((task.answer || '').trim());
+    const stage = getTaskStage(task);
+    const numBlocked = typeof blockedCount === 'number' ? blockedCount : blockedCount ? 1 : 0;
+    const attachCount = Array.isArray(task.attachments) ? task.attachments.length : 0;
     const cloudIcon =
       '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
       '<path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 4 4 0 0 0 7 18z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>' +
@@ -458,6 +533,22 @@
       .filter(Boolean)
       .join(' ');
 
+    let quickActionsHtml = '';
+    if (!isQ && !task.done) {
+      if (stage === 'triaged' && numBlocked === 0) {
+        quickActionsHtml =
+          '<div class="task-card-actions">' +
+          '  <button type="button" class="card-action-btn is-ready" data-action="approve-ready" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '">Approve → Ready</button>' +
+          '</div>';
+      } else if (stage === 'review') {
+        quickActionsHtml =
+          '<div class="task-card-actions">' +
+          '  <button type="button" class="card-action-btn is-signoff" data-action="signoff-archive" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '">Sign Off &amp; Archive</button>' +
+          '  <button type="button" class="card-action-btn" data-action="send-back-ready" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '">Send Back → Ready</button>' +
+          '</div>';
+      }
+    }
+
     return (
       '<div class="task-swipe-wrap" data-project-id="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '">' +
       '  <div class="task-swipe-underlay" aria-hidden="true">' +
@@ -469,11 +560,15 @@
       '    <div class="task-body">' +
       '      <div class="task-title' + (task.done ? ' done' : '') + '">' + esc(task.title) + '</div>' +
       (task.description ? '<div class="task-desc">' + esc(task.description) + '</div>' : '') +
+      (stage === 'review' && task.verifyHint
+        ? '<div class="task-verify-preview"><strong>Verify:</strong> ' + esc(task.verifyHint) + '</div>'
+        : '') +
       (isQ && isAnswered
         ? '<div class="task-answer-preview"><strong>Answer:</strong> ' + esc(task.answer) + '</div>'
         : '') +
       '      <div class="task-meta">' +
-      '        <span class="meta-pill prio-' + esc(prio) + '">' + esc(prio) + '</span>' +
+      (stage ? '<span class="meta-pill stage-' + esc(stage) + '">' + esc(formatStageLabel(stage)) + '</span>' : '') +
+      '        <span class="meta-pill prio-' + esc(prio) + '">' + esc(formatPriorityLabel(prio)) + '</span>' +
       (isQ
         ? '<span class="meta-pill ' +
           (isAnswered ? 'question-answered' : 'question-waiting') +
@@ -484,11 +579,17 @@
       (isQ && task.relatedTaskId
         ? '<span class="meta-pill project">for ' + esc(task.relatedTaskId) + '</span>'
         : '') +
-      (!isQ && isBlocked ? '<span class="meta-pill question-waiting">Blocked</span>' : '') +
+      (!isQ && numBlocked > 0
+        ? '<span class="meta-pill question-waiting">Blocked by ' + numBlocked + ' ' + (numBlocked === 1 ? 'question' : 'questions') + '</span>'
+        : '') +
+      (attachCount > 0
+        ? '<span class="meta-pill project">' + attachCount + ' ' + (attachCount === 1 ? 'file' : 'files') + '</span>'
+        : '') +
       (projectLabel ? '<span class="meta-pill project">' + esc(projectLabel) + '</span>' : '') +
       (task.createdBy === 'agent' ? '<span class="meta-pill agent">agent</span>' : '') +
       (task.pendingSync ? '<span class="meta-pill cloud">' + cloudIcon + ' Pending sync</span>' : '') +
       '      </div>' +
+      quickActionsHtml +
       '    </div>' +
       '  </div>' +
       '</div>'
@@ -673,7 +774,7 @@
     } else if (q) {
       const matches = [];
       for (const proj of merged) {
-        const blockedSet = getBlockedTaskIds(proj);
+        const blockedCounts = getBlockedQuestionCounts(proj);
         const tasks = (proj.board && proj.board.tasks) || [];
         for (const t of tasks) {
           if (t.done) continue;
@@ -686,10 +787,14 @@
             '\n' +
             (t.relatedTaskId || '') +
             '\n' +
+            (t.verifyHint || '') +
+            '\n' +
+            (t.reviewNotes || '') +
+            '\n' +
             t.id
           ).toLowerCase();
           if (hay.includes(q)) {
-            matches.push({ proj, task: t, isBlocked: blockedSet.has(t.id) });
+            matches.push({ proj, task: t, blockedCount: blockedCounts.get(t.id) || 0 });
           }
         }
       }
@@ -710,7 +815,7 @@
                 m.proj.projectId,
                 m.task,
                 m.proj.projectName || m.proj.projectId,
-                m.isBlocked
+                m.blockedCount
               )
             )
             .join('') +
@@ -793,7 +898,7 @@
   function renderProjectView(main, project) {
     const categories = (project.board && project.board.categories) || [];
     const tasks = (project.board && project.board.tasks) || [];
-    const blockedSet = getBlockedTaskIds(project);
+    const blockedCounts = getBlockedQuestionCounts(project);
 
     let currentCatId = activeCategoryByProject[project.projectId];
     if (!currentCatId || !categories.some((c) => c.id === currentCatId)) {
@@ -807,10 +912,18 @@
       (t) => !t.done && !(t.answer || '').trim()
     ).length;
 
+    const stageCounts = Object.create(null);
+    for (const s of STAGE_ORDER) stageCounts[s] = 0;
+    for (const t of tasks) {
+      if (t.done || t.type === 'question') continue;
+      const st = getTaskStage(t) || 'inbox';
+      stageCounts[st] = (stageCounts[st] || 0) + 1;
+    }
+
     const tabsHtml = categories
       .map((cat) => {
         const count = tasks.filter((t) => !t.done && t.categoryId === cat.id).length;
-        const isActive = !projectQuestionsOnly && cat.id === currentCatId;
+        const isActive = !projectQuestionsOnly && projectStageFilter === 'all' && cat.id === currentCatId;
         return (
           '<button type="button" class="cat-tab' + (isActive ? ' active' : '') + '" data-action="select-cat" data-cat-id="' + esc(cat.id) + '">' +
           '  <span>' + esc(cat.name) + '</span>' +
@@ -829,6 +942,23 @@
       '  <span>Column</span>' +
       '</button>';
 
+    const stageFilterHtml =
+      '<div class="stage-filter-bar" role="group" aria-label="Stage filter">' +
+      '<button type="button" class="filter-pill' + (projectStageFilter === 'all' && !projectQuestionsOnly ? ' active' : '') + '" data-action="select-stage-filter" data-stage="all">All</button>' +
+      STAGE_ORDER.map((s) => {
+        const cnt = stageCounts[s] || 0;
+        const isActive = !projectQuestionsOnly && projectStageFilter === s;
+        return (
+          '<button type="button" class="filter-pill stage-filter-pill' +
+          (isActive ? ' active' : '') +
+          '" data-action="select-stage-filter" data-stage="' + esc(s) + '">' +
+          '<span>' + esc(formatStageLabel(s)) + '</span>' +
+          (cnt > 0 ? '<span class="filter-pill-badge">' + cnt + '</span>' : '') +
+          '</button>'
+        );
+      }).join('') +
+      '</div>';
+
     const filterBarHtml =
       '<div class="project-filter-bar">' +
       renderQuestionFilterButtonHtml(
@@ -837,15 +967,21 @@
         totalQuestions,
         unansweredQuestions
       ) +
-      (projectQuestionsOnly ? '<span class="filter-bar-meta">All columns</span>' : '') +
-      '</div>';
+      (projectQuestionsOnly
+        ? '<span class="filter-bar-meta">All columns</span>'
+        : projectStageFilter !== 'all'
+          ? '<span class="filter-bar-meta">' + esc(formatStageLabel(projectStageFilter)) + ' · All columns</span>'
+          : '') +
+      '</div>' +
+      stageFilterHtml;
+
+    const catNameById = Object.create(null);
+    for (const c of categories) {
+      catNameById[c.id] = c.name;
+    }
 
     let listHtml = '';
     if (projectQuestionsOnly) {
-      const catNameById = Object.create(null);
-      for (const c of categories) {
-        catNameById[c.id] = c.name;
-      }
       listHtml =
         allProjectQuestions.length === 0
           ? '<div class="empty-state"><h2>No questions</h2><p>Tap + below to add a question, or tap a column tab to view all tasks.</p></div>'
@@ -856,7 +992,26 @@
                   project.projectId,
                   t,
                   catNameById[t.categoryId] || '',
-                  false
+                  0
+                )
+              )
+              .join('') +
+            '</div>';
+    } else if (projectStageFilter !== 'all') {
+      const stageTasks = tasks.filter(
+        (t) => !t.done && t.type !== 'question' && getTaskStage(t) === projectStageFilter
+      );
+      listHtml =
+        stageTasks.length === 0
+          ? '<div class="empty-state"><h2>No ' + esc(formatStageLabel(projectStageFilter).toLowerCase()) + ' tasks</h2><p>Switch stages or tap All to return to column tabs.</p></div>'
+          : '<div class="task-list">' +
+            stageTasks
+              .map((t) =>
+                renderTaskCardHtml(
+                  project.projectId,
+                  t,
+                  catNameById[t.categoryId] || '',
+                  blockedCounts.get(t.id) || 0
                 )
               )
               .join('') +
@@ -867,7 +1022,7 @@
         catTasks.length === 0
           ? '<div class="empty-state"><h2>All clear here</h2><p>Tap + below to add a task or question to this category.</p></div>'
           : '<div class="task-list">' +
-            catTasks.map((t) => renderTaskCardHtml(project.projectId, t, '', blockedSet.has(t.id))).join('') +
+            catTasks.map((t) => renderTaskCardHtml(project.projectId, t, '', blockedCounts.get(t.id) || 0)).join('') +
             '</div>';
     }
 
@@ -1204,7 +1359,7 @@
         '  <div class="field-group">' +
         '    <label class="field-label" for="qa-title">' + (isQ ? 'Question' : 'Title') + '</label>' +
         '    <input id="qa-title" class="input" type="text" placeholder="' +
-        (isQ ? 'What needs clarifying? (!high / !low)' : 'What needs doing? (!high / !low)') +
+        (isQ ? 'What needs clarifying? (!high / !low / !hold)' : 'What needs doing? (!high / !low / !hold)') +
         '" value="' + esc(activeSheet.title || '') + '" required />' +
         '  </div>' +
         (isQ && linkableTasks.length > 0
@@ -1226,12 +1381,12 @@
         '  <div class="field-group">' +
         '    <label class="field-label">Priority</label>' +
         '    <div class="pill-row">' +
-        ['low', 'normal', 'high']
+        ['hold', 'low', 'normal', 'high']
           .map(
             (p) =>
               '<button type="button" class="choice-pill' +
               (activeSheet.priority === p ? ' active-' + p : '') +
-              '" data-action="sheet-prio" data-prio="' + p + '">' + p + '</button>'
+              '" data-action="sheet-prio" data-prio="' + p + '">' + esc(formatPriorityLabel(p)) + '</button>'
           )
           .join('') +
         '    </div>' +
@@ -1266,12 +1421,106 @@
         ? (isUnanswered ? 'Answer Question · ' : 'Question · ') + esc(activeSheet.taskId)
         : 'Edit Task · ' + esc(activeSheet.taskId);
 
+      const blockedCount = !isQ
+        ? projTasks.filter(
+            (t) =>
+              !t.done &&
+              t.type === 'question' &&
+              !(t.answer || '').trim() &&
+              t.relatedTaskId === activeSheet.taskId
+          ).length
+        : 0;
+      const curStage = activeSheet.stage || 'inbox';
+      let workflowBarHtml = '';
+      if (!isQ) {
+        if (curStage === 'triaged' && blockedCount === 0) {
+          workflowBarHtml =
+            '<div class="sheet-workflow-bar">' +
+            '  <button type="button" class="btn btn-primary btn-full" data-action="sheet-approve-ready">Approve → Ready</button>' +
+            '</div>';
+        } else if (curStage === 'review') {
+          workflowBarHtml =
+            '<div class="sheet-workflow-bar">' +
+            '  <button type="button" class="btn btn-success" style="flex:1;" data-action="sheet-signoff-archive">Sign Off &amp; Archive</button>' +
+            '  <button type="button" class="btn" data-action="sheet-send-back-ready">Send Back → Ready</button>' +
+            '</div>';
+        }
+      }
+
+      const hasTriageData = Boolean(
+        (activeSheet.filesText || '').trim() ||
+          (activeSheet.acceptanceText || '').trim() ||
+          (activeSheet.blastState || '').trim() ||
+          (activeSheet.blastUi || '').trim() ||
+          (activeSheet.blastLifecycle || '').trim() ||
+          (activeSheet.verifyHint || '').trim() ||
+          (activeSheet.reviewNotes || '').trim() ||
+          (activeSheet.attachments && activeSheet.attachments.length > 0)
+      );
+
+      const attachmentsHtml =
+        activeSheet.attachments && activeSheet.attachments.length > 0
+          ? '<div class="field-group">' +
+            '  <div class="field-label">Attachments (desktop files)</div>' +
+            '  <div class="attachment-chips">' +
+            activeSheet.attachments
+              .map(
+                (a) =>
+                  '<div class="attachment-chip">' +
+                  '  <span class="attachment-chip-name">' + esc(a.name) + '</span>' +
+                  '  <span class="attachment-chip-path">' + esc(a.path) + '</span>' +
+                  (a.summary ? '<span class="attachment-chip-summary">' + esc(a.summary) + '</span>' : '') +
+                  '</div>'
+              )
+              .join('') +
+            '  </div>' +
+            '</div>'
+          : '';
+
+      const triageSectionHtml = !isQ
+        ? '<details class="triage-details"' + (hasTriageData ? ' open' : '') + '>' +
+          '  <summary class="triage-details-summary">Triage, Verification &amp; Attachments</summary>' +
+          '  <div class="triage-details-body">' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="ed-verify">Verify Hint</label>' +
+          '      <input id="ed-verify" class="input" type="text" placeholder="e.g. --preset=finale_wheel or URL/steps" value="' + esc(activeSheet.verifyHint || '') + '" />' +
+          '    </div>' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="ed-notes">Review Notes</label>' +
+          '      <textarea id="ed-notes" class="textarea" placeholder="What changed and what checks passed...">' + esc(activeSheet.reviewNotes || '') + '</textarea>' +
+          '    </div>' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="ed-files">Pinned Files (one per line)</label>' +
+          '      <textarea id="ed-files" class="textarea" placeholder="src/storage.ts">' + esc(activeSheet.filesText || '') + '</textarea>' +
+          '    </div>' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="ed-acceptance">Acceptance Criteria (one per line)</label>' +
+          '      <textarea id="ed-acceptance" class="textarea" placeholder="npm test passes">' + esc(activeSheet.acceptanceText || '') + '</textarea>' +
+          '    </div>' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="ed-blast-state">Blast Radius · State</label>' +
+          '      <input id="ed-blast-state" class="input" type="text" placeholder="State / store impact" value="' + esc(activeSheet.blastState || '') + '" />' +
+          '    </div>' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="ed-blast-ui">Blast Radius · UI</label>' +
+          '      <input id="ed-blast-ui" class="input" type="text" placeholder="UI / rendering impact" value="' + esc(activeSheet.blastUi || '') + '" />' +
+          '    </div>' +
+          '    <div class="field-group">' +
+          '      <label class="field-label" for="ed-blast-lifecycle">Blast Radius · Lifecycle</label>' +
+          '      <input id="ed-blast-lifecycle" class="input" type="text" placeholder="Init / cleanup / sync impact" value="' + esc(activeSheet.blastLifecycle || '') + '" />' +
+          '    </div>' +
+          attachmentsHtml +
+          '  </div>' +
+          '</details>'
+        : '';
+
       panel.innerHTML =
         '<div class="sheet-handle"></div>' +
         '<div class="sheet-header">' +
         '  <div class="sheet-title">' + sheetHeading + '</div>' +
         '  <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">×</button>' +
         '</div>' +
+        workflowBarHtml +
         '<form id="edit-task-form" class="field-group">' +
         (isQ
           ? '  <div class="field-group">' +
@@ -1291,6 +1540,19 @@
         '      <button type="button" class="choice-pill' + (isQ ? ' active' : '') + '" data-action="sheet-type" data-card-type="question">Question</button>' +
         '    </div>' +
         '  </div>' +
+        (!isQ
+          ? '  <div class="field-group">' +
+            '    <label class="field-label">Stage</label>' +
+            '    <div class="pill-row">' +
+            STAGE_ORDER.map(
+              (s) =>
+                '<button type="button" class="choice-pill' +
+                (curStage === s ? ' active-stage-' + s : '') +
+                '" data-action="sheet-stage" data-stage="' + esc(s) + '">' + esc(formatStageLabel(s)) + '</button>'
+            ).join('') +
+            '    </div>' +
+            '  </div>'
+          : '') +
         (isQ && (linkableTasks.length > 0 || activeSheet.relatedTaskId)
           ? '  <div class="field-group">' +
             '    <label class="field-label" for="ed-related">Blocks task</label>' +
@@ -1327,12 +1589,12 @@
         '  <div class="field-group">' +
         '    <label class="field-label">Priority</label>' +
         '    <div class="pill-row">' +
-        ['low', 'normal', 'high']
+        ['hold', 'low', 'normal', 'high']
           .map(
             (p) =>
               '<button type="button" class="choice-pill' +
               (activeSheet.priority === p ? ' active-' + p : '') +
-              '" data-action="sheet-prio" data-prio="' + p + '">' + p + '</button>'
+              '" data-action="sheet-prio" data-prio="' + p + '">' + esc(formatPriorityLabel(p)) + '</button>'
           )
           .join('') +
         '    </div>' +
@@ -1341,6 +1603,7 @@
         '    <label class="field-label" for="ed-desc">' + (isQ ? 'Agent Context' : 'Description') + '</label>' +
         '    <textarea id="ed-desc" class="textarea">' + esc(activeSheet.description) + '</textarea>' +
         '  </div>' +
+        triageSectionHtml +
         '  <div class="sheet-actions">' +
         '    <button type="button" class="btn btn-danger" data-action="edit-delete">' +
         (activeSheet.confirmDelete ? 'Confirm Delete?' : 'Delete') +
@@ -1505,6 +1768,7 @@
     } else if (action === 'back-hub') {
       activeProjectId = null;
       projectQuestionsOnly = false;
+      projectStageFilter = 'all';
       renderAll();
     } else if (action === 'refresh') {
       void flushOutboxAndSync(false);
@@ -1520,6 +1784,10 @@
     } else if (action === 'toggle-project-questions') {
       projectQuestionsOnly = !projectQuestionsOnly;
       renderMain();
+    } else if (action === 'select-stage-filter') {
+      projectStageFilter = target.getAttribute('data-stage') || 'all';
+      projectQuestionsOnly = false;
+      renderMain();
     } else if (action === 'open-add-column') {
       if (activeProjectId) {
         activeSheet = {
@@ -1534,12 +1802,35 @@
       activeProjectId = target.getAttribute('data-project-id');
       lastQuickAddProjectId = activeProjectId;
       projectQuestionsOnly = false;
+      projectStageFilter = 'all';
       renderAll();
     } else if (action === 'select-cat') {
       if (activeProjectId) {
         activeCategoryByProject[activeProjectId] = target.getAttribute('data-cat-id');
         projectQuestionsOnly = false;
+        projectStageFilter = 'all';
         renderMain();
+      }
+    } else if (action === 'approve-ready' || action === 'send-back-ready') {
+      e.stopPropagation();
+      const pid = target.getAttribute('data-project-id');
+      const tid = target.getAttribute('data-task-id');
+      if (pid && tid) {
+        queueStageUpdate(
+          pid,
+          tid,
+          'ready',
+          action === 'approve-ready' ? 'Approved → Ready' : 'Sent back → Ready'
+        );
+      }
+    } else if (action === 'signoff-archive') {
+      e.stopPropagation();
+      const pid = target.getAttribute('data-project-id');
+      const tid = target.getAttribute('data-task-id');
+      const proj = getMergedProjects().find((p) => p.projectId === pid);
+      const task = proj && proj.board && proj.board.tasks.find((t) => t.id === tid);
+      if (proj && task) {
+        completeTaskWithUndo(pid, task);
       }
     } else if (action === 'complete-task') {
       e.stopPropagation();
@@ -1592,7 +1883,30 @@
       activeSheet.priority = target.getAttribute('data-prio');
       activeSheet.skipFocus = true;
       renderSheet();
-    } else if (action === 'edit-complete' && activeSheet && activeSheet.kind === 'edit') {
+    } else if (action === 'sheet-stage' && activeSheet) {
+      activeSheet.stage = target.getAttribute('data-stage') || 'inbox';
+      activeSheet.skipFocus = true;
+      renderSheet();
+    } else if (
+      (action === 'sheet-approve-ready' || action === 'sheet-send-back-ready') &&
+      activeSheet &&
+      activeSheet.kind === 'edit'
+    ) {
+      const pid = activeSheet.projectId;
+      const tid = activeSheet.taskId;
+      activeSheet = null;
+      renderSheet();
+      queueStageUpdate(
+        pid,
+        tid,
+        'ready',
+        action === 'sheet-approve-ready' ? 'Approved → Ready' : 'Sent back → Ready'
+      );
+    } else if (
+      (action === 'edit-complete' || action === 'sheet-signoff-archive') &&
+      activeSheet &&
+      activeSheet.kind === 'edit'
+    ) {
       const pid = activeSheet.projectId;
       const tid = activeSheet.taskId;
       const proj = getMergedProjects().find((p) => p.projectId === pid);
@@ -1665,6 +1979,7 @@
       activeProjectId = null;
       hubQuestionsOnly = false;
       projectQuestionsOnly = false;
+      projectStageFilter = 'all';
       activeSheet = null;
       renderAll();
     }
@@ -1697,6 +2012,13 @@
       if (el.id === 'ed-title') activeSheet.title = el.value;
       if (el.id === 'ed-desc') activeSheet.description = el.value;
       if (el.id === 'ed-answer') activeSheet.answer = el.value;
+      if (el.id === 'ed-verify') activeSheet.verifyHint = el.value;
+      if (el.id === 'ed-notes') activeSheet.reviewNotes = el.value;
+      if (el.id === 'ed-files') activeSheet.filesText = el.value;
+      if (el.id === 'ed-acceptance') activeSheet.acceptanceText = el.value;
+      if (el.id === 'ed-blast-state') activeSheet.blastState = el.value;
+      if (el.id === 'ed-blast-ui') activeSheet.blastUi = el.value;
+      if (el.id === 'ed-blast-lifecycle') activeSheet.blastLifecycle = el.value;
     } else if (activeSheet && activeSheet.kind === 'add-column') {
       if (el.id === 'add-col-name') {
         activeSheet.name = el.value;
@@ -1878,6 +2200,43 @@
         const nextRelated = (activeSheet.relatedTaskId || '').trim();
         if (nextRelated !== (activeSheet.originalRelatedTaskId || '').trim()) {
           payload.relatedTaskId = nextRelated || null;
+          changed = true;
+        }
+      } else {
+        if ((activeSheet.stage || 'inbox') !== (activeSheet.originalStage || 'inbox')) {
+          payload.stage = activeSheet.stage || 'inbox';
+          changed = true;
+        }
+        if ((activeSheet.filesText || '') !== (activeSheet.originalFilesText || '')) {
+          const parsedFiles = parseLines(activeSheet.filesText);
+          payload.files = parsedFiles.length > 0 ? parsedFiles : null;
+          changed = true;
+        }
+        if ((activeSheet.acceptanceText || '') !== (activeSheet.originalAcceptanceText || '')) {
+          const parsedAcc = parseLines(activeSheet.acceptanceText);
+          payload.acceptance = parsedAcc.length > 0 ? parsedAcc : null;
+          changed = true;
+        }
+        if (
+          (activeSheet.blastState || '').trim() !== (activeSheet.originalBlastState || '').trim() ||
+          (activeSheet.blastUi || '').trim() !== (activeSheet.originalBlastUi || '').trim() ||
+          (activeSheet.blastLifecycle || '').trim() !== (activeSheet.originalBlastLifecycle || '').trim()
+        ) {
+          const nextBlast = {};
+          if ((activeSheet.blastState || '').trim()) nextBlast.state = activeSheet.blastState.trim();
+          if ((activeSheet.blastUi || '').trim()) nextBlast.ui = activeSheet.blastUi.trim();
+          if ((activeSheet.blastLifecycle || '').trim()) {
+            nextBlast.lifecycle = activeSheet.blastLifecycle.trim();
+          }
+          payload.blastRadius = Object.keys(nextBlast).length > 0 ? nextBlast : null;
+          changed = true;
+        }
+        if ((activeSheet.verifyHint || '').trim() !== (activeSheet.originalVerifyHint || '').trim()) {
+          payload.verifyHint = (activeSheet.verifyHint || '').trim() || null;
+          changed = true;
+        }
+        if ((activeSheet.reviewNotes || '').trim() !== (activeSheet.originalReviewNotes || '').trim()) {
+          payload.reviewNotes = (activeSheet.reviewNotes || '').trim() || null;
           changed = true;
         }
       }
@@ -2112,6 +2471,7 @@
         if (activeProjectId) {
           activeProjectId = null;
           projectQuestionsOnly = false;
+          projectStageFilter = 'all';
           renderAll();
           return;
         }

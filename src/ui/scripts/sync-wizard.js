@@ -36,35 +36,64 @@ function formatSyncError(err, fallback) {
   return msg;
 }
 
+function updateSyncHeaderControls() {
+  const syncNowBtn = document.getElementById('sync-now-btn');
+  const syncNowLabel = document.getElementById('sync-now-label');
+  if (!syncNowBtn) return;
+
+  const st = syncWizardState.status;
+  const configured = st ? Boolean(st.configured) : Boolean(state.syncConfigured);
+  syncNowBtn.style.display = configured ? 'inline-flex' : 'none';
+  if (!configured) {
+    syncNowBtn.disabled = false;
+    syncNowBtn.classList.remove('syncing', 'has-pending');
+    if (syncNowLabel) syncNowLabel.textContent = 'Sync now';
+    return;
+  }
+
+  const busy = Boolean(syncWizardState.busy);
+  const pendingOps = Number(st?.pendingOpsTotal || 0);
+  syncNowBtn.disabled = busy;
+  syncNowBtn.classList.toggle('syncing', busy);
+  syncNowBtn.classList.toggle('has-pending', !busy && pendingOps > 0);
+  if (syncNowLabel) {
+    syncNowLabel.textContent = busy ? 'Syncing...' : 'Sync now';
+  }
+  syncNowBtn.title = busy
+    ? 'Syncing projects...'
+    : pendingOps > 0
+      ? `Sync all projects now (${pendingOps} pending mobile update(s))`
+      : 'Sync all projects now';
+}
+
 function updateSyncStatusDot() {
   const dot = document.getElementById('sync-status-dot');
   const btn = document.getElementById('sync-setup-btn');
   const st = syncWizardState.status;
-  if (!dot || !btn) return;
-
-  dot.classList.remove('connected', 'pending', 'error');
-  if (!st || !st.configured) {
-    btn.title = 'Set up Mobile PWA sync';
-    return;
+  if (dot && btn) {
+    dot.classList.remove('connected', 'pending', 'error');
+    if (!st || !st.configured) {
+      btn.title = 'Set up Mobile PWA sync';
+    } else if (!st.relayReachable) {
+      dot.classList.add('error');
+      btn.title = `Mobile sync error: ${st.relayError || 'unreachable'}`;
+    } else if (st.pendingOpsTotal > 0) {
+      dot.classList.add('pending');
+      btn.title = `Mobile sync (${st.pendingOpsTotal} pending mobile update(s))`;
+    } else {
+      dot.classList.add('connected');
+      const label = st.config?.provider === 'github-gist' ? 'GitHub Gist' : 'Relay';
+      btn.title = `Mobile sync active via ${label} (${st.remoteProjectCount} remote project(s))`;
+    }
   }
-
-  if (!st.relayReachable) {
-    dot.classList.add('error');
-    btn.title = `Mobile sync error: ${st.relayError || 'unreachable'}`;
-  } else if (st.pendingOpsTotal > 0) {
-    dot.classList.add('pending');
-    btn.title = `Mobile sync (${st.pendingOpsTotal} pending mobile update(s))`;
-  } else {
-    dot.classList.add('connected');
-    const label = st.config?.provider === 'github-gist' ? 'GitHub Gist' : 'Relay';
-    btn.title = `Mobile sync active via ${label} (${st.remoteProjectCount} remote project(s))`;
-  }
+  updateSyncHeaderControls();
 }
 
 async function loadSyncStatus() {
   try {
     const data = await api('/api/sync/status', { silent: true });
     syncWizardState.status = data;
+    state.syncConfigured = Boolean(data?.configured);
     updateSyncStatusDot();
   } catch {
     // Non-fatal during boot
@@ -82,6 +111,7 @@ async function refreshSyncModalData(preserveWizardMode) {
     syncWizardState.status = status;
     syncWizardState.env = env;
     syncWizardState.pairing = pairing;
+    state.syncConfigured = Boolean(status?.configured);
 
     if (!syncWizardState.ghPwaUrl) {
       syncWizardState.ghPwaUrl = env.defaultPwaUrl || 'https://p4ckp4ck.github.io/cork';
@@ -336,11 +366,15 @@ async function submitSyncWizardSetup(method) {
   }
 }
 
-async function triggerSyncNowFromModal() {
+async function triggerSyncNow() {
   if (syncWizardState.busy) return;
   syncWizardState.busy = true;
   syncWizardState.error = '';
-  renderSyncModal();
+  updateSyncHeaderControls();
+  const modalEl = document.getElementById('sync-modal');
+  if (modalEl && modalEl.classList.contains('open')) {
+    renderSyncModal();
+  }
 
   try {
     const res = await api('/api/sync', {
@@ -352,18 +386,42 @@ async function triggerSyncNowFromModal() {
     const applied = Array.isArray(res.synced)
       ? res.synced.reduce((acc, item) => acc + (item.appliedCount || 0), 0)
       : 0;
-    showToast(
-      applied > 0
-        ? `Synced ${syncedCount} project(s), applied ${applied} mobile update(s)`
-        : `Synced ${syncedCount} project(s)`
-    );
-    await Promise.all([refreshSyncModalData(true), loadBoard(), loadProjects()]);
+    const errors = Array.isArray(res.errors) ? res.errors : [];
+    if (errors.length > 0) {
+      const firstErr = errors[0]?.error || 'Sync completed with errors';
+      syncWizardState.error = firstErr;
+      showToast(`Synced ${syncedCount} project(s), ${errors.length} error(s): ${firstErr}`);
+    } else {
+      showToast(
+        applied > 0
+          ? `Synced ${syncedCount} project(s), applied ${applied} mobile update(s)`
+          : `Synced ${syncedCount} project(s)`
+      );
+    }
+    const isModalOpenNow = Boolean(document.getElementById('sync-modal')?.classList.contains('open'));
+    await Promise.all([
+      isModalOpenNow ? refreshSyncModalData(true) : loadSyncStatus(),
+      loadBoard(),
+      loadProjects(),
+    ]);
   } catch (err) {
-    syncWizardState.error = formatSyncError(err, 'Sync failed.');
+    const msg = formatSyncError(err, 'Sync failed.');
+    syncWizardState.error = msg;
+    if (!document.getElementById('sync-modal')?.classList.contains('open')) {
+      showToast(msg);
+    }
   } finally {
     syncWizardState.busy = false;
-    renderSyncModal();
+    updateSyncHeaderControls();
+    const modalAfter = document.getElementById('sync-modal');
+    if (modalAfter && modalAfter.classList.contains('open')) {
+      renderSyncModal();
+    }
   }
+}
+
+async function triggerSyncNowFromModal() {
+  return triggerSyncNow();
 }
 
 async function toggleAutoSyncFromModal(checked) {
@@ -422,8 +480,11 @@ async function handleDisconnectSync() {
 
   try {
     await api('/api/sync/config', { method: 'DELETE' });
+    state.syncConfigured = false;
+    syncWizardState.status = null;
     syncWizardState.pairing = { configured: false };
     syncWizardState.lastSetupResult = null;
+    updateSyncStatusDot();
     showToast('Disconnected mobile sync');
     await refreshSyncModalData(false);
   } catch (err) {
@@ -870,6 +931,7 @@ function renderSyncDashboardHtml() {
 function renderSyncModal() {
   const body = document.getElementById('sync-modal-body');
   const heading = document.getElementById('sync-modal-heading');
+  updateSyncHeaderControls();
   if (!body) return;
 
   if (syncWizardState.mode === 'loading') {

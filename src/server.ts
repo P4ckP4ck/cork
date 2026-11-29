@@ -20,7 +20,7 @@ import {
   writeServerInfo,
 } from './registry.js';
 import { RunningRelayHandle, serveMobilePwaAsset, startRelayServer } from './relay.js';
-import { BoardStorage } from './storage.js';
+import { BoardStorage, MAX_ATTACHMENT_BYTES, normalizeBlastRadius, normalizeOptionalText, normalizePriority, normalizeStage, normalizeStringList, TASK_STAGES, validateAttachmentName } from './storage.js';
 import {
   DEFAULT_GITHUB_PWA_URL,
   RelayRequestError,
@@ -39,7 +39,7 @@ import {
   syncProject,
   writeSyncConfig,
 } from './sync.js';
-import { CardType, Priority, SyncConfig } from './types.js';
+import { CardType, SyncConfig, TaskStage } from './types.js';
 
 declare const __CORK_UI_HTML__: string | undefined;
 
@@ -70,27 +70,221 @@ interface ProjectContext {
 }
 
 class BadRequestError extends Error {}
+class PayloadTooLargeError extends Error {}
 
-function readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+const MAX_JSON_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES = MAX_ATTACHMENT_BYTES + 512 * 1024;
+
+function readRawBody(req: http.IncomingMessage, maxBytes = MAX_UPLOAD_BODY_BYTES): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    let raw = '';
-    req.on('data', (chunk) => {
-      raw += chunk;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf-8') : chunk;
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        req.resume();
+        reject(new PayloadTooLargeError(`Request body exceeds ${maxBytes} bytes limit`));
+        return;
+      }
+      chunks.push(buf);
     });
     req.on('end', () => {
-      if (!raw.trim()) return resolve({});
-      try {
-        const parsed: unknown = JSON.parse(raw);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          return reject(new BadRequestError('Request body must be a JSON object'));
-        }
-        resolve(parsed as Record<string, unknown>);
-      } catch {
-        reject(new BadRequestError('Invalid JSON request body'));
-      }
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
+}
+
+async function readBody(
+  req: http.IncomingMessage,
+  maxBytes = MAX_JSON_BODY_BYTES
+): Promise<Record<string, unknown>> {
+  const buf = await readRawBody(req, maxBytes);
+  const raw = buf.toString('utf-8');
+  if (!raw.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new BadRequestError('Invalid JSON request body');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new BadRequestError('Request body must be a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function parseMultipartFormData(
+  buf: Buffer,
+  contentType: string
+): {
+  fields: Record<string, string>;
+  file?: { filename: string; contentType?: string; data: Buffer };
+} {
+  const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  if (!boundaryMatch) {
+    throw new BadRequestError('Missing multipart boundary');
+  }
+  const boundary = boundaryMatch[1] || boundaryMatch[2];
+  const boundaryBuf = Buffer.from(`--${boundary}`, 'latin1');
+  const fields: Record<string, string> = {};
+  let file: { filename: string; contentType?: string; data: Buffer } | undefined;
+
+  let pos = buf.indexOf(boundaryBuf);
+  if (pos === -1) {
+    throw new BadRequestError('Invalid multipart payload');
+  }
+
+  while (pos !== -1) {
+    pos += boundaryBuf.length;
+    if (buf[pos] === 0x2d && buf[pos + 1] === 0x2d) break; // -- closing boundary
+    if (buf[pos] === 0x0d && buf[pos + 1] === 0x0a) pos += 2;
+    else if (buf[pos] === 0x0a) pos += 1;
+
+    const nextBoundary = buf.indexOf(boundaryBuf, pos);
+    if (nextBoundary === -1) break;
+
+    let partEnd = nextBoundary;
+    if (buf[partEnd - 2] === 0x0d && buf[partEnd - 1] === 0x0a) partEnd -= 2;
+    else if (buf[partEnd - 1] === 0x0a) partEnd -= 1;
+
+    let headerEnd = buf.indexOf(Buffer.from('\r\n\r\n'), pos);
+    let sepLen = 4;
+    if (headerEnd === -1 || headerEnd >= partEnd) {
+      headerEnd = buf.indexOf(Buffer.from('\n\n'), pos);
+      sepLen = 2;
+    }
+    if (headerEnd === -1 || headerEnd >= partEnd) {
+      pos = nextBoundary;
+      continue;
+    }
+
+    const headerText = buf.slice(pos, headerEnd).toString('utf-8');
+    const bodyBuf = buf.slice(headerEnd + sepLen, partEnd);
+    const dispMatch = headerText.match(/content-disposition:\s*[^\r\n]*\bname="([^"]+)"/i);
+    const fieldName = dispMatch?.[1];
+    const filenameMatch = headerText.match(/content-disposition:\s*[^\r\n]*\bfilename="([^"]*)"/i);
+    const partTypeMatch = headerText.match(/content-type:\s*([^\r\n;]+)/i);
+
+    if (filenameMatch) {
+      file = {
+        filename: filenameMatch[1],
+        contentType: partTypeMatch?.[1]?.trim(),
+        data: bodyBuf,
+      };
+    } else if (fieldName) {
+      fields[fieldName] = bodyBuf.toString('utf-8');
+    }
+
+    pos = nextBoundary;
+  }
+
+  return { fields, file };
+}
+
+interface ParsedAttachmentInput {
+  kind: 'snapshot' | 'buffer';
+  name: string;
+  data: unknown;
+  mime?: string;
+  summary?: string;
+}
+
+function parseAttachmentInputsFromBody(body: Record<string, unknown>): ParsedAttachmentInput[] {
+  const inputs: ParsedAttachmentInput[] = [];
+  if (body.snapshot !== undefined) {
+    const rawName = typeof body.snapshotName === 'string' && body.snapshotName.trim()
+      ? body.snapshotName.trim()
+      : 'context.json';
+    const name = validateAttachmentName(rawName);
+    const jsonSize = Buffer.byteLength(JSON.stringify(body.snapshot, null, 2) + '\n', 'utf-8');
+    if (jsonSize > MAX_ATTACHMENT_BYTES) {
+      throw new PayloadTooLargeError(`Attachment "${name}" exceeds ${MAX_ATTACHMENT_BYTES} bytes`);
+    }
+    inputs.push({
+      kind: 'snapshot',
+      name,
+      data: body.snapshot,
+      summary: typeof body.snapshotSummary === 'string' ? body.snapshotSummary : undefined,
+    });
+  }
+
+  const rawList: unknown[] = [];
+  if (body.attachment && typeof body.attachment === 'object') rawList.push(body.attachment);
+  if (Array.isArray(body.attachments)) rawList.push(...body.attachments);
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new BadRequestError('Invalid attachment entry');
+    }
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.name !== 'string' || !obj.name.trim()) {
+      throw new BadRequestError('Attachment name is required');
+    }
+    const name = validateAttachmentName(obj.name);
+    if (typeof obj.content !== 'string') {
+      throw new BadRequestError('Attachment content must be a string');
+    }
+    const encoding = obj.encoding === 'base64' ? 'base64' : 'utf8';
+    const dataBuf = Buffer.from(obj.content, encoding);
+    if (dataBuf.length > MAX_ATTACHMENT_BYTES) {
+      throw new PayloadTooLargeError(`Attachment "${name}" exceeds ${MAX_ATTACHMENT_BYTES} bytes`);
+    }
+    inputs.push({
+      kind: 'buffer',
+      name,
+      data: dataBuf,
+      mime: typeof obj.mime === 'string' ? obj.mime : undefined,
+      summary: typeof obj.summary === 'string' ? obj.summary : undefined,
+    });
+  }
+
+  return inputs;
+}
+
+function parseStageField(raw: unknown): TaskStage | undefined {
+  if (raw === undefined) return undefined;
+  const stage = normalizeStage(raw);
+  if (!stage) {
+    throw new BadRequestError(`Invalid stage "${String(raw)}". Valid stages: ${TASK_STAGES.join(', ')}`);
+  }
+  return stage;
+}
+
+function isUnsafeAttachmentSegment(rawSegment: string): boolean {
+  if (!rawSegment) return true;
+  if (
+    rawSegment.includes('..') ||
+    rawSegment.includes('/') ||
+    rawSegment.includes('\\') ||
+    /%2f|%5c|%2e/i.test(rawSegment)
+  ) {
+    return true;
+  }
+  try {
+    const decoded = decodeURIComponent(rawSegment);
+    return (
+      !decoded ||
+      decoded.includes('\0') ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      decoded.includes('..') ||
+      decoded.startsWith('.') ||
+      /^[a-zA-Z]:/.test(decoded)
+    );
+  } catch {
+    return true;
+  }
 }
 
 function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
@@ -552,6 +746,7 @@ export async function startServer(
         return sendJson(res, 200, {
           projectName: path.basename(ctx.projectPath) || ctx.projectPath,
           projectPath: ctx.projectPath,
+          syncConfigured: Boolean(readSyncConfig()),
           files: {
             dir: ctx.storage.dirName,
             backlog: ctx.storage.backlogFilename,
@@ -973,7 +1168,20 @@ export async function startServer(
         if (typeof body.title !== 'string' || !body.title.trim()) {
           return sendJson(res, 400, { error: 'Title is required' });
         }
-        const task = ctx.storage.addTask({
+        const stage = parseStageField(body.stage);
+        let attachmentInputs: ParsedAttachmentInput[] = [];
+        try {
+          attachmentInputs = parseAttachmentInputsFromBody(body);
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            return sendJson(res, 413, { error: err.message });
+          }
+          return sendJson(res, 400, {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+
+        let task = ctx.storage.addTask({
           title: body.title,
           type: body.type === 'question' ? 'question' : 'task',
           category:
@@ -982,15 +1190,37 @@ export async function startServer(
               : typeof body.category === 'string'
                 ? body.category
                 : undefined,
-          priority: (['low', 'normal', 'high'].includes(body.priority as string)
-            ? body.priority
-            : 'normal') as Priority,
+          priority: normalizePriority(body.priority) ?? 'normal',
+          stage,
           description: typeof body.description === 'string' ? body.description : '',
           answer: typeof body.answer === 'string' ? body.answer : undefined,
           relatedTaskId: typeof body.relatedTaskId === 'string' ? body.relatedTaskId : undefined,
+          files: normalizeStringList(body.files),
+          acceptance: normalizeStringList(body.acceptance),
+          blastRadius: normalizeBlastRadius(body.blastRadius),
+          verifyHint: normalizeOptionalText(body.verifyHint),
+          reviewNotes: normalizeOptionalText(body.reviewNotes),
           createdBy: body.createdBy === 'agent' ? 'agent' : 'human',
           done: typeof body.done === 'boolean' ? body.done : false,
         });
+
+        for (const item of attachmentInputs) {
+          if (item.kind === 'snapshot') {
+            ctx.storage.attachJsonSnapshot(task.id, item.data, {
+              name: item.name,
+              summary: item.summary,
+            });
+          } else {
+            ctx.storage.attachBuffer(task.id, item.data as Buffer, item.name, {
+              mime: item.mime,
+              summary: item.summary,
+              alreadySanitized: true,
+            });
+          }
+        }
+        if (attachmentInputs.length > 0) {
+          task = ctx.storage.readBoard().tasks.find((t) => t.id === task.id) ?? task;
+        }
         return sendJson(res, 201, task);
       }
 
@@ -1005,9 +1235,158 @@ export async function startServer(
         });
       }
 
-      // Single task (Archive, Reopen, Update, Delete)
+      // Raw URL path traversal guard for attachment routes before URL normalization hides `..`
+      const rawReqPath = (req.url || '').split('?')[0];
+      if (rawReqPath.startsWith('/api/tasks/') && rawReqPath.includes('/attachments/')) {
+        const rawSeg = rawReqPath.slice(rawReqPath.indexOf('/attachments/') + '/attachments/'.length);
+        if (isUnsafeAttachmentSegment(rawSeg)) {
+          return sendJson(res, 400, { error: 'Invalid attachment filename' });
+        }
+      }
+
+      // Single task (Attachments, Archive, Reopen, Update, Delete)
       if (pathname.startsWith('/api/tasks/')) {
         const rest = pathname.slice('/api/tasks/'.length);
+
+        const attachMatch = rest.match(/^([^/]+)\/attachments(?:\/(.+))?$/);
+        if (attachMatch) {
+          const ctx = getProjectCtxOrRespond();
+          if (!ctx) return;
+          const taskId = decodeURIComponent(attachMatch[1]);
+          const rawNameSeg = attachMatch[2];
+
+          if (method === 'POST' && !rawNameSeg) {
+            const exists = ctx.storage.readBoard().tasks.some((t) => t.id === taskId);
+            if (!exists) {
+              return sendJson(res, 404, { error: 'Task not found' });
+            }
+
+            const contentType = String(req.headers['content-type'] || '');
+            const lowerCt = contentType.toLowerCase();
+            let attachment;
+
+            try {
+              if (lowerCt.includes('multipart/form-data')) {
+                const rawBuf = await readRawBody(req, MAX_UPLOAD_BODY_BYTES);
+                const parsed = parseMultipartFormData(rawBuf, contentType);
+                if (!parsed.file) {
+                  return sendJson(res, 400, { error: 'Missing file field in multipart upload' });
+                }
+                const targetName = validateAttachmentName(
+                  parsed.fields.name?.trim() || parsed.file.filename
+                );
+                if (parsed.file.data.length > MAX_ATTACHMENT_BYTES) {
+                  return sendJson(res, 413, {
+                    error: `Attachment "${targetName}" exceeds ${MAX_ATTACHMENT_BYTES} bytes`,
+                  });
+                }
+                attachment = ctx.storage.attachBuffer(taskId, parsed.file.data, targetName, {
+                  mime: parsed.file.contentType,
+                  summary: parsed.fields.summary,
+                  alreadySanitized: true,
+                });
+              } else if (lowerCt.includes('application/json') || !lowerCt) {
+                const body = await readBody(req, MAX_UPLOAD_BODY_BYTES);
+                if (body.snapshot !== undefined) {
+                  const name = validateAttachmentName(
+                    typeof body.name === 'string' && body.name.trim()
+                      ? body.name
+                      : 'context.json'
+                  );
+                  const jsonLen = Buffer.byteLength(
+                    JSON.stringify(body.snapshot, null, 2) + '\n',
+                    'utf-8'
+                  );
+                  if (jsonLen > MAX_ATTACHMENT_BYTES) {
+                    return sendJson(res, 413, {
+                      error: `Attachment "${name}" exceeds ${MAX_ATTACHMENT_BYTES} bytes`,
+                    });
+                  }
+                  attachment = ctx.storage.attachJsonSnapshot(taskId, body.snapshot, {
+                    name,
+                    summary: typeof body.summary === 'string' ? body.summary : undefined,
+                  });
+                } else {
+                  if (typeof body.name !== 'string' || !body.name.trim()) {
+                    return sendJson(res, 400, {
+                      error: 'Provide either "snapshot" or "name" + "content".',
+                    });
+                  }
+                  if (typeof body.content !== 'string') {
+                    return sendJson(res, 400, { error: 'Attachment "content" must be a string' });
+                  }
+                  const name = validateAttachmentName(body.name);
+                  const encoding = body.encoding === 'base64' ? 'base64' : 'utf8';
+                  const dataBuf = Buffer.from(body.content, encoding);
+                  if (dataBuf.length > MAX_ATTACHMENT_BYTES) {
+                    return sendJson(res, 413, {
+                      error: `Attachment "${name}" exceeds ${MAX_ATTACHMENT_BYTES} bytes`,
+                    });
+                  }
+                  attachment = ctx.storage.attachBuffer(taskId, dataBuf, name, {
+                    mime: typeof body.mime === 'string' ? body.mime : undefined,
+                    summary: typeof body.summary === 'string' ? body.summary : undefined,
+                    alreadySanitized: true,
+                  });
+                }
+              } else {
+                const rawBuf = await readRawBody(req, MAX_ATTACHMENT_BYTES);
+                const rawName = reqUrl.searchParams.get('name') || 'attachment.bin';
+                const name = validateAttachmentName(rawName);
+                attachment = ctx.storage.attachBuffer(taskId, rawBuf, name, {
+                  mime: contentType.split(';')[0]?.trim() || undefined,
+                  summary: reqUrl.searchParams.get('summary') || undefined,
+                  alreadySanitized: true,
+                });
+              }
+            } catch (err) {
+              if (err instanceof PayloadTooLargeError) {
+                return sendJson(res, 413, { error: err.message });
+              }
+              if ((err as { code?: string }).code === 'ATTACHMENT_TOO_LARGE') {
+                return sendJson(res, 413, { error: (err as Error).message });
+              }
+              return sendJson(res, 400, {
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+
+            const updatedTask = ctx.storage.readBoard().tasks.find((t) => t.id === taskId);
+            return sendJson(res, 201, { attachment, task: updatedTask });
+          }
+
+          if (method === 'GET' && rawNameSeg) {
+            if (isUnsafeAttachmentSegment(rawNameSeg)) {
+              return sendJson(res, 400, { error: 'Invalid attachment filename' });
+            }
+            const name = decodeURIComponent(rawNameSeg);
+            let resolved;
+            try {
+              resolved = ctx.storage.resolveAttachmentFile(taskId, name);
+            } catch (err) {
+              return sendJson(res, 400, {
+                error: err instanceof Error ? err.message : 'Invalid attachment filename',
+              });
+            }
+            if (!resolved) {
+              return sendJson(res, 404, { error: 'Attachment not found' });
+            }
+            const content = fs.readFileSync(resolved.fullPath);
+            const rawMime = resolved.attachment.mime || 'application/octet-stream';
+            const safeMime =
+              rawMime.includes('html') || rawMime.includes('svg')
+                ? 'text/plain; charset=utf-8'
+                : rawMime;
+            res.writeHead(200, {
+              'Content-Type': safeMime,
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            res.end(content);
+            return;
+          }
+        }
+
         if (rest.endsWith('/reopen') && method === 'POST') {
           const ctx = getProjectCtxOrRespond();
           if (!ctx) return;
@@ -1034,12 +1413,12 @@ export async function startServer(
             const ctx = getProjectCtxOrRespond();
             if (!ctx) return;
             const body = await readBody(req);
+            const stage = parseStageField(body.stage);
             const updated = ctx.storage.updateTask(taskId, {
               title: typeof body.title === 'string' ? body.title : undefined,
               description: typeof body.description === 'string' ? body.description : undefined,
-              priority: ['low', 'normal', 'high'].includes(body.priority as string)
-                ? (body.priority as Priority)
-                : undefined,
+              priority: normalizePriority(body.priority),
+              stage,
               category: typeof body.categoryId === 'string' ? body.categoryId : undefined,
               done: typeof body.done === 'boolean' ? body.done : undefined,
               type:
@@ -1051,6 +1430,36 @@ export async function startServer(
                 typeof body.relatedTaskId === 'string' || body.relatedTaskId === null
                   ? body.relatedTaskId
                   : undefined,
+              files:
+                body.files === null
+                  ? null
+                  : Array.isArray(body.files)
+                    ? (normalizeStringList(body.files) ?? null)
+                    : undefined,
+              acceptance:
+                body.acceptance === null
+                  ? null
+                  : Array.isArray(body.acceptance)
+                    ? (normalizeStringList(body.acceptance) ?? null)
+                    : undefined,
+              blastRadius:
+                body.blastRadius === null
+                  ? null
+                  : body.blastRadius && typeof body.blastRadius === 'object'
+                    ? (normalizeBlastRadius(body.blastRadius) ?? null)
+                    : undefined,
+              verifyHint:
+                body.verifyHint === null
+                  ? null
+                  : typeof body.verifyHint === 'string'
+                    ? body.verifyHint
+                    : undefined,
+              reviewNotes:
+                body.reviewNotes === null
+                  ? null
+                  : typeof body.reviewNotes === 'string'
+                    ? body.reviewNotes
+                    : undefined,
               targetIndex: typeof body.targetIndex === 'number' ? body.targetIndex : undefined,
               beforeTaskId:
                 typeof body.beforeTaskId === 'string' || body.beforeTaskId === null
@@ -1075,6 +1484,9 @@ export async function startServer(
 
       sendJson(res, 404, { error: 'Route not found' });
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return sendJson(res, 413, { error: err.message });
+      }
       if (err instanceof BadRequestError) {
         return sendJson(res, 400, { error: err.message });
       }

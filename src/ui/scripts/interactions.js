@@ -46,6 +46,14 @@ function setActorFilter(actor) {
   renderBoard();
 }
 
+function setStageFilter(stage) {
+  filters.stage = stage || 'all';
+  document.querySelectorAll('#stage-filter-group [data-stage]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.stage === filters.stage);
+  });
+  renderBoard();
+}
+
 function toggleQuestionsFilter() {
   filters.questionsOnly = !filters.questionsOnly;
   renderBoard();
@@ -196,10 +204,10 @@ function onQuickAddInput(value) {
   if (!activeComposer) return;
   activeComposer.draft = value;
   const parsed = extractInlinePriority(value, activeComposer.priority);
-  if (parsed.priority !== activeComposer.priority && /(?:^|\s)!(high|normal|low|h|l)(?=\s|$)/i.test(value)) {
+  if (parsed.priority !== activeComposer.priority && /(?:^|\s)!(high|normal|low|hold|on-hold|onhold|h|l)(?=\s|$)/i.test(value)) {
     activeComposer.priority = parsed.priority;
     document.querySelectorAll('.prio-mini').forEach((btn) => {
-      const p = btn.textContent.toLowerCase();
+      const p = btn.dataset.composerPrio || btn.textContent.toLowerCase();
       btn.className = 'prio-mini' + (p === parsed.priority ? ` active-${p}` : '');
     });
   }
@@ -409,6 +417,23 @@ async function onDropTask(e, targetCategoryId) {
     method: 'PATCH',
     body: JSON.stringify({ categoryId: targetCategoryId, beforeTaskId }),
   });
+  await loadBoard();
+}
+
+async function onDropTaskOnStage(e, targetStage) {
+  if (!draggedTaskId) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const taskId = draggedTaskId;
+  clearDropIndicators();
+  draggedTaskId = null;
+  if (!taskId || !targetStage) return;
+
+  await api(withProject(`/api/tasks/${encodeURIComponent(taskId)}`), {
+    method: 'PATCH',
+    body: JSON.stringify({ stage: targetStage }),
+  });
+  showToast(`Moved ${taskId} to ${formatStageLabel(targetStage)}`);
   await loadBoard();
 }
 
@@ -717,13 +742,35 @@ async function completeTask(id) {
 async function cyclePriority(id) {
   const task = state.board.tasks.find((t) => t.id === id);
   if (!task) return;
-  const order = ['low', 'normal', 'high'];
+  const order = ['hold', 'low', 'normal', 'high'];
   const next = order[(order.indexOf(task.priority) + 1) % order.length];
   await api(withProject(`/api/tasks/${encodeURIComponent(id)}`), {
     method: 'PATCH',
     body: JSON.stringify({ priority: next }),
   });
   await loadBoard();
+}
+
+async function approveTaskToReady(id) {
+  await api(withProject(`/api/tasks/${encodeURIComponent(id)}`), {
+    method: 'PATCH',
+    body: JSON.stringify({ stage: 'ready' }),
+  });
+  showToast(`Approved ${id} → Ready`);
+  await Promise.all([loadBoard(), loadProjects()]);
+}
+
+async function sendBackToReady(id) {
+  await api(withProject(`/api/tasks/${encodeURIComponent(id)}`), {
+    method: 'PATCH',
+    body: JSON.stringify({ stage: 'ready' }),
+  });
+  showToast(`Sent ${id} back → Ready`);
+  await Promise.all([loadBoard(), loadProjects()]);
+}
+
+async function signOffAndArchiveTask(id) {
+  await completeTask(id);
 }
 
 async function reopenArchived(id) {
@@ -811,6 +858,111 @@ function renderBlockedBanner(containerId, task) {
   el.style.display = 'flex';
 }
 
+function parseLinesInput(raw) {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function formatLinesInput(arr) {
+  return Array.isArray(arr) ? arr.join('\n') : '';
+}
+
+function copyVerifyHint(inputId) {
+  const el = document.getElementById(inputId);
+  const val = el ? String(el.value || '').trim() : '';
+  if (!val) return;
+  copyToClipboard(val, 'Copied verify hint');
+}
+
+function renderAttachmentsListHtml(taskId, attachments) {
+  const list = Array.isArray(attachments) ? attachments : [];
+  if (list.length === 0) {
+    return '<div class="attachments-empty">No attachments</div>';
+  }
+  return list
+    .map((a) => {
+      const url = withProject(
+        `/api/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(a.name)}`
+      );
+      return `
+        <div class="attachment-row">
+          <a class="attachment-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(a.name)}</a>
+          <span class="attachment-path">${esc(a.path)}</span>
+          ${a.summary ? `<span class="attachment-summary">${esc(a.summary)}</span>` : ''}
+        </div>`;
+    })
+    .join('');
+}
+
+function renderWorkflowActionBar(containerId, task, fromDetailPane) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!task || isQuestion(task) || task.done) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  const stage = getTaskStage(task);
+  const links = getTaskQuestionLinks();
+  const isBlocked = (links.blockingByTaskId.get(task.id)?.length || 0) > 0;
+  const closeCall = fromDetailPane ? '' : 'closeModal(); ';
+
+  if (stage === 'triaged' && !isBlocked) {
+    el.style.display = 'flex';
+    el.innerHTML = `<button type="button" class="btn btn-primary" onclick="${closeCall}approveTaskToReady('${esc(task.id)}')">Approve → Ready</button>`;
+    return;
+  }
+  if (stage === 'review') {
+    el.style.display = 'flex';
+    el.innerHTML = `
+      <button type="button" class="btn btn-primary" onclick="${closeCall}signOffAndArchiveTask('${esc(task.id)}')">Sign Off &amp; Archive</button>
+      <button type="button" class="btn" onclick="${closeCall}sendBackToReady('${esc(task.id)}')">Send Back → Ready</button>
+    `;
+    return;
+  }
+  el.style.display = 'none';
+  el.innerHTML = '';
+}
+
+function triggerAttachUpload(inputId) {
+  const input = document.getElementById(inputId);
+  if (input && typeof input.click === 'function') {
+    input.click();
+  }
+}
+
+async function handleAttachmentFileChange(taskId, inputEl) {
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if (!taskId || !file) return;
+  const fd = new FormData();
+  fd.append('file', file, file.name);
+  const res = await fetch(withProject(`/api/tasks/${encodeURIComponent(taskId)}/attachments`), {
+    method: 'POST',
+    body: fd,
+  });
+  const data = await res.json().catch(() => ({}));
+  inputEl.value = '';
+  if (!res.ok) {
+    showToast(data.error || `Upload failed (${res.status})`);
+    return;
+  }
+  showToast(`Attached ${data.attachment?.name || file.name}`);
+  await loadBoard();
+  const refreshed = (state.board.tasks || []).find((t) => t.id === taskId);
+  if (refreshed) {
+    const modalList = document.getElementById('modal-attachments-list');
+    if (modalList && document.getElementById('edit-id')?.value === taskId) {
+      modalList.innerHTML = renderAttachmentsListHtml(taskId, refreshed.attachments);
+    }
+    const dpList = document.getElementById('dp-attachments-list');
+    if (dpList && selectedTaskId === taskId) {
+      dpList.innerHTML = renderAttachmentsListHtml(taskId, refreshed.attachments);
+    }
+  }
+}
+
 function syncCardTypeFieldsUi(cfg, type) {
   const isQ = type === 'question';
   document.querySelectorAll(`#${cfg.typeGroupId} .seg-btn`).forEach((btn) => {
@@ -820,6 +972,10 @@ function syncCardTypeFieldsUi(cfg, type) {
 
   const relField = document.getElementById(cfg.relatedFieldId);
   if (relField) relField.style.display = isQ ? 'flex' : 'none';
+  const stageField = cfg.stageFieldId ? document.getElementById(cfg.stageFieldId) : null;
+  if (stageField) stageField.style.display = isQ ? 'none' : 'flex';
+  const triageDetails = cfg.triageDetailsId ? document.getElementById(cfg.triageDetailsId) : null;
+  if (triageDetails) triageDetails.style.display = isQ ? 'none' : 'block';
   const ansField = document.getElementById(cfg.answerFieldId);
   if (ansField) ansField.style.display = isQ ? 'flex' : 'none';
 
@@ -871,6 +1027,8 @@ function setDetailPaneType(type, markDirty = true) {
       typeGroupId: 'dp-type-group',
       typeDataAttr: 'dpType',
       relatedFieldId: 'dp-related-field',
+      stageFieldId: 'dp-stage-field',
+      triageDetailsId: 'dp-triage-details',
       answerFieldId: 'dp-answer-field',
       titleLabelId: 'dp-title-label',
       titleId: 'dp-title',
@@ -921,6 +1079,43 @@ function syncDetailPaneFromTask(task) {
   const ansEl = document.getElementById('dp-answer');
   if (ansEl) ansEl.value = task.answer || '';
 
+  const stageEl = document.getElementById('dp-stage');
+  if (stageEl) stageEl.value = getTaskStage(task) || 'inbox';
+
+  const blast = task.blastRadius || {};
+  const verifyEl = document.getElementById('dp-verify-hint');
+  const notesEl = document.getElementById('dp-review-notes');
+  const filesEl = document.getElementById('dp-files');
+  const accEl = document.getElementById('dp-acceptance');
+  const bStateEl = document.getElementById('dp-blast-state');
+  const bUiEl = document.getElementById('dp-blast-ui');
+  const bLifeEl = document.getElementById('dp-blast-lifecycle');
+  if (verifyEl) verifyEl.value = task.verifyHint || '';
+  if (notesEl) notesEl.value = task.reviewNotes || '';
+  if (filesEl) filesEl.value = formatLinesInput(task.files);
+  if (accEl) accEl.value = formatLinesInput(task.acceptance);
+  if (bStateEl) bStateEl.value = blast.state || '';
+  if (bUiEl) bUiEl.value = blast.ui || '';
+  if (bLifeEl) bLifeEl.value = blast.lifecycle || '';
+
+  const attachListEl = document.getElementById('dp-attachments-list');
+  if (attachListEl) {
+    attachListEl.innerHTML = renderAttachmentsListHtml(task.id, task.attachments);
+  }
+  const dpDetails = document.getElementById('dp-triage-details');
+  if (dpDetails) {
+    dpDetails.open = Boolean(
+      task.verifyHint ||
+        task.reviewNotes ||
+        (task.files && task.files.length) ||
+        (task.acceptance && task.acceptance.length) ||
+        blast.state ||
+        blast.ui ||
+        blast.lifecycle ||
+        (task.attachments && task.attachments.length)
+    );
+  }
+
   detailPanePriority = task.priority;
   document.querySelectorAll('#dp-prio-group .seg-btn').forEach((btn) => {
     const p = btn.dataset.dpPrio;
@@ -934,6 +1129,7 @@ function syncDetailPaneFromTask(task) {
 
   populateRelatedTaskSelect('dp-related-task', task.relatedTaskId || '', task.id);
   renderBlockedBanner('dp-blocked-banner', task);
+  renderWorkflowActionBar('dp-workflow-actions', task, true);
   setDetailPaneType(isQuestion(task) ? 'question' : 'task', false);
 
   document.getElementById('dp-meta').innerHTML = `
@@ -985,6 +1181,25 @@ async function saveDetailPane() {
     payload.answer = ansEl ? ansEl.value : '';
     const relVal = relEl ? relEl.value.trim() : '';
     payload.relatedTaskId = relVal || null;
+  } else {
+    const stageEl = document.getElementById('dp-stage');
+    if (stageEl && stageEl.value) payload.stage = stageEl.value;
+    const filesArr = parseLinesInput(document.getElementById('dp-files')?.value || '');
+    const accArr = parseLinesInput(document.getElementById('dp-acceptance')?.value || '');
+    const blast = {};
+    const bs = (document.getElementById('dp-blast-state')?.value || '').trim();
+    const bu = (document.getElementById('dp-blast-ui')?.value || '').trim();
+    const bl = (document.getElementById('dp-blast-lifecycle')?.value || '').trim();
+    if (bs) blast.state = bs;
+    if (bu) blast.ui = bu;
+    if (bl) blast.lifecycle = bl;
+    payload.files = filesArr.length > 0 ? filesArr : null;
+    payload.acceptance = accArr.length > 0 ? accArr : null;
+    payload.blastRadius = Object.keys(blast).length > 0 ? blast : null;
+    const vh = (document.getElementById('dp-verify-hint')?.value || '').trim();
+    const rn = (document.getElementById('dp-review-notes')?.value || '').trim();
+    payload.verifyHint = vh || null;
+    payload.reviewNotes = rn || null;
   }
   if (!payload.title) {
     if (typeof titleEl.focus === 'function') titleEl.focus();
@@ -1088,6 +1303,7 @@ function hideTilePopover(immediate) {
       'prio-high',
       'prio-normal',
       'prio-low',
+      'prio-hold',
       'card-question',
       'question-answered',
       'question-unanswered'
@@ -1144,6 +1360,8 @@ function setModalType(type) {
       typeGroupId: 'modal-type-group',
       typeDataAttr: 'type',
       relatedFieldId: 'edit-related-field',
+      stageFieldId: 'edit-stage-field',
+      triageDetailsId: 'modal-triage-details',
       answerFieldId: 'edit-answer-field',
       titleLabelId: 'edit-title-label',
       titleId: 'edit-title',
@@ -1193,6 +1411,28 @@ function openCreateModal(categoryId, preset = {}) {
   document.getElementById('edit-desc').value = preset.description || '';
   const ansEl = document.getElementById('edit-answer');
   if (ansEl) ansEl.value = preset.answer || '';
+  const stageEl = document.getElementById('edit-stage');
+  if (stageEl) stageEl.value = preset.stage || 'inbox';
+  const verifyEl = document.getElementById('edit-verify-hint');
+  const notesEl = document.getElementById('edit-review-notes');
+  const filesEl = document.getElementById('edit-files');
+  const accEl = document.getElementById('edit-acceptance');
+  const bStateEl = document.getElementById('edit-blast-state');
+  const bUiEl = document.getElementById('edit-blast-ui');
+  const bLifeEl = document.getElementById('edit-blast-lifecycle');
+  if (verifyEl) verifyEl.value = '';
+  if (notesEl) notesEl.value = '';
+  if (filesEl) filesEl.value = '';
+  if (accEl) accEl.value = '';
+  if (bStateEl) bStateEl.value = '';
+  if (bUiEl) bUiEl.value = '';
+  if (bLifeEl) bLifeEl.value = '';
+  const attachField = document.getElementById('modal-attachments-field');
+  if (attachField) attachField.style.display = 'none';
+  const modalDetails = document.getElementById('modal-triage-details');
+  if (modalDetails) modalDetails.open = false;
+  renderWorkflowActionBar('modal-workflow-actions', null, false);
+
   setModalPriority(preset.priority || 'normal');
   document.getElementById('modal-delete-btn').style.display = 'none';
   document.getElementById('modal-complete-btn').style.display = 'none';
@@ -1219,6 +1459,42 @@ function openEditModal(id) {
   document.getElementById('edit-desc').value = task.description;
   const ansEl = document.getElementById('edit-answer');
   if (ansEl) ansEl.value = task.answer || '';
+
+  const stageEl = document.getElementById('edit-stage');
+  if (stageEl) stageEl.value = getTaskStage(task) || 'inbox';
+  const blast = task.blastRadius || {};
+  const verifyEl = document.getElementById('edit-verify-hint');
+  const notesEl = document.getElementById('edit-review-notes');
+  const filesEl = document.getElementById('edit-files');
+  const accEl = document.getElementById('edit-acceptance');
+  const bStateEl = document.getElementById('edit-blast-state');
+  const bUiEl = document.getElementById('edit-blast-ui');
+  const bLifeEl = document.getElementById('edit-blast-lifecycle');
+  if (verifyEl) verifyEl.value = task.verifyHint || '';
+  if (notesEl) notesEl.value = task.reviewNotes || '';
+  if (filesEl) filesEl.value = formatLinesInput(task.files);
+  if (accEl) accEl.value = formatLinesInput(task.acceptance);
+  if (bStateEl) bStateEl.value = blast.state || '';
+  if (bUiEl) bUiEl.value = blast.ui || '';
+  if (bLifeEl) bLifeEl.value = blast.lifecycle || '';
+  const attachField = document.getElementById('modal-attachments-field');
+  if (attachField) attachField.style.display = 'flex';
+  const attachList = document.getElementById('modal-attachments-list');
+  if (attachList) attachList.innerHTML = renderAttachmentsListHtml(task.id, task.attachments);
+  const modalDetails = document.getElementById('modal-triage-details');
+  if (modalDetails) {
+    modalDetails.open = Boolean(
+      task.verifyHint ||
+        task.reviewNotes ||
+        (task.files && task.files.length) ||
+        (task.acceptance && task.acceptance.length) ||
+        blast.state ||
+        blast.ui ||
+        blast.lifecycle ||
+        (task.attachments && task.attachments.length)
+    );
+  }
+
   setModalPriority(task.priority);
   document.getElementById('modal-delete-btn').style.display = 'inline-flex';
   document.getElementById('modal-complete-btn').style.display = 'inline-flex';
@@ -1234,6 +1510,7 @@ function openEditModal(id) {
   populateCategorySelect(task.categoryId);
   populateRelatedTaskSelect('edit-related-task', task.relatedTaskId || '', task.id);
   renderBlockedBanner('modal-blocked-banner', task);
+  renderWorkflowActionBar('modal-workflow-actions', task, false);
   setModalType(isQuestion(task) ? 'question' : 'task');
   document.getElementById('task-modal').classList.add('open');
   autoResizeTextarea(titleEl);
@@ -1269,6 +1546,33 @@ async function saveTaskModal() {
       payload.relatedTaskId = relVal;
     } else if (id) {
       payload.relatedTaskId = null;
+    }
+  } else {
+    const stageEl = document.getElementById('edit-stage');
+    if (stageEl && stageEl.value) payload.stage = stageEl.value;
+    const filesArr = parseLinesInput(document.getElementById('edit-files')?.value || '');
+    const accArr = parseLinesInput(document.getElementById('edit-acceptance')?.value || '');
+    const blast = {};
+    const bs = (document.getElementById('edit-blast-state')?.value || '').trim();
+    const bu = (document.getElementById('edit-blast-ui')?.value || '').trim();
+    const bl = (document.getElementById('edit-blast-lifecycle')?.value || '').trim();
+    if (bs) blast.state = bs;
+    if (bu) blast.ui = bu;
+    if (bl) blast.lifecycle = bl;
+    const vh = (document.getElementById('edit-verify-hint')?.value || '').trim();
+    const rn = (document.getElementById('edit-review-notes')?.value || '').trim();
+    if (id) {
+      payload.files = filesArr.length > 0 ? filesArr : null;
+      payload.acceptance = accArr.length > 0 ? accArr : null;
+      payload.blastRadius = Object.keys(blast).length > 0 ? blast : null;
+      payload.verifyHint = vh || null;
+      payload.reviewNotes = rn || null;
+    } else {
+      if (filesArr.length > 0) payload.files = filesArr;
+      if (accArr.length > 0) payload.acceptance = accArr;
+      if (Object.keys(blast).length > 0) payload.blastRadius = blast;
+      if (vh) payload.verifyHint = vh;
+      if (rn) payload.reviewNotes = rn;
     }
   }
   if (!payload.title) {

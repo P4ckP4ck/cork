@@ -5,6 +5,7 @@ let state = {
   defaultProject: '',
   projects: [],
   files: { dir: '.cork', backlog: 'backlog.jsonc', archive: 'archive.json' },
+  syncConfigured: false,
   board: { categories: [], tasks: [] },
   archive: [],
   agentInstructions: { projectDir: '', snippet: '', targets: [] },
@@ -15,7 +16,7 @@ let projectSwitchSeq = 0;
 let pendingProjectPath = '';
 let sidebarOpen = false;
 let addingProject = false;
-let filters = { prio: 'all', actor: 'all', questionsOnly: false };
+let filters = { prio: 'all', actor: 'all', stage: 'all', questionsOnly: false };
 let activeTab = 'board';
 let activeView = 'board';
 let collapsedCategories = new Set();
@@ -83,6 +84,33 @@ const CHECK_CIRCLE_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="
 
 const dropIndicator = document.createElement('div');
 dropIndicator.className = 'drop-indicator';
+
+const TASK_STAGES = ['inbox', 'triaged', 'ready', 'in_progress', 'review'];
+const STAGE_LABELS = {
+  inbox: 'Inbox',
+  triaged: 'Triaged',
+  ready: 'Ready',
+  in_progress: 'In Progress',
+  review: 'Review',
+};
+
+function normalizeStageClient(value) {
+  if (typeof value !== 'string') return null;
+  const norm = value.trim().toLowerCase();
+  if (norm === 'in-progress' || norm === 'in progress' || norm === 'inprogress') {
+    return 'in_progress';
+  }
+  return TASK_STAGES.includes(norm) ? norm : null;
+}
+
+function getTaskStage(t) {
+  if (!t || isQuestion(t)) return null;
+  return normalizeStageClient(t.stage) || 'inbox';
+}
+
+function formatStageLabel(stage) {
+  return STAGE_LABELS[stage] || 'Inbox';
+}
 
 function isQuestion(t) {
   return Boolean(t && t.type === 'question');
@@ -209,14 +237,22 @@ function formatRelativeTime(iso) {
   return iso.slice(0, 10);
 }
 
+function formatPriorityLabel(prio) {
+  if (prio === 'hold') return 'On hold';
+  if (prio === 'high') return 'High';
+  if (prio === 'low') return 'Low';
+  return 'Normal';
+}
+
 function extractInlinePriority(rawTitle, fallbackPriority) {
   let prio = fallbackPriority || 'normal';
-  const tokenRe = /(?:^|\s)!(high|normal|low|h|l)(?=\s|$)/gi;
+  const tokenRe = /(?:^|\s)!(high|normal|low|hold|on-hold|onhold|h|l)(?=\s|$)/gi;
   const cleaned = rawTitle
     .replace(tokenRe, (_m, tok) => {
       const norm = tok.toLowerCase();
       if (norm === 'high' || norm === 'h') prio = 'high';
       else if (norm === 'low' || norm === 'l') prio = 'low';
+      else if (norm === 'hold' || norm === 'on-hold' || norm === 'onhold') prio = 'hold';
       else if (norm === 'normal') prio = 'normal';
       return ' ';
     })
@@ -321,6 +357,12 @@ function applyBoardData(data) {
     activeProjectPath = data.projectPath;
   }
   if (data.files) state.files = data.files;
+  if (typeof data.syncConfigured === 'boolean') {
+    state.syncConfigured = data.syncConfigured;
+    if (typeof updateSyncHeaderControls === 'function') {
+      updateSyncHeaderControls();
+    }
+  }
   state.board = data.board;
 
   const projectKey = state.projectPath || state.projectName;
@@ -387,7 +429,7 @@ function updateAgentStatusDot() {
 /* Persistence & Sidebar */
 function initView() {
   const saved = localStorage.getItem('cork-view');
-  if (saved === 'board' || saved === 'list' || saved === 'tiles') {
+  if (saved === 'board' || saved === 'pipeline' || saved === 'list' || saved === 'tiles') {
     activeView = saved;
   }
   document.querySelectorAll('#view-switcher [data-view]').forEach((btn) => {
@@ -396,7 +438,7 @@ function initView() {
 }
 
 function setView(view) {
-  if (view !== 'board' && view !== 'list' && view !== 'tiles') return;
+  if (view !== 'board' && view !== 'pipeline' && view !== 'list' && view !== 'tiles') return;
   activeView = view;
   localStorage.setItem('cork-view', view);
   document.querySelectorAll('#view-switcher [data-view]').forEach((btn) => {
@@ -410,7 +452,7 @@ function setView(view) {
 }
 
 function cycleView() {
-  const order = ['board', 'list', 'tiles'];
+  const order = ['board', 'pipeline', 'list', 'tiles'];
   const next = order[(order.indexOf(activeView) + 1) % order.length];
   setView(next);
 }

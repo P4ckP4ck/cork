@@ -228,15 +228,19 @@ function parseScannedPairingUrl(rawText) {
 
 function parseQuickPriority(rawTitle, fallbackPriority) {
   let priority =
-    fallbackPriority === 'high' || fallbackPriority === 'low' || fallbackPriority === 'normal'
+    fallbackPriority === 'high' ||
+    fallbackPriority === 'low' ||
+    fallbackPriority === 'normal' ||
+    fallbackPriority === 'hold'
       ? fallbackPriority
       : 'normal';
-  const tokenRe = /(?:^|\s)!(high|normal|low|h|l)(?=\s|$)/gi;
+  const tokenRe = /(?:^|\s)!(high|normal|low|hold|on-hold|onhold|h|l)(?=\s|$)/gi;
   const title = String(rawTitle || '')
     .replace(tokenRe, function (_match, tok) {
       const norm = tok.toLowerCase();
       if (norm === 'high' || norm === 'h') priority = 'high';
       else if (norm === 'low' || norm === 'l') priority = 'low';
+      else if (norm === 'hold' || norm === 'on-hold' || norm === 'onhold') priority = 'hold';
       else if (norm === 'normal') priority = 'normal';
       return ' ';
     })
@@ -283,7 +287,52 @@ function generateTempCategoryId() {
 }
 
 function normalizePriorityValue(prio) {
-  return prio === 'high' || prio === 'normal' || prio === 'low' ? prio : null;
+  if (typeof prio !== 'string') return null;
+  const norm = prio.trim().toLowerCase();
+  if (norm === 'hold' || norm === 'on-hold' || norm === 'on_hold' || norm === 'on hold') {
+    return 'hold';
+  }
+  return norm === 'high' || norm === 'normal' || norm === 'low' ? norm : null;
+}
+
+function normalizeStageValue(stage) {
+  if (typeof stage !== 'string') return null;
+  const norm = stage.trim().toLowerCase();
+  if (norm === 'in-progress' || norm === 'in progress' || norm === 'inprogress') {
+    return 'in_progress';
+  }
+  return norm === 'inbox' ||
+    norm === 'triaged' ||
+    norm === 'ready' ||
+    norm === 'in_progress' ||
+    norm === 'review'
+    ? norm
+    : null;
+}
+
+function normalizeStringListValue(value) {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set();
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeBlastRadiusValue(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const out = {};
+  if (typeof value.state === 'string' && value.state.trim()) out.state = value.state.trim();
+  if (typeof value.ui === 'string' && value.ui.trim()) out.ui = value.ui.trim();
+  if (typeof value.lifecycle === 'string' && value.lifecycle.trim()) {
+    out.lifecycle = value.lifecycle.trim();
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function resolveSnapshotCategoryId(categories, categoryId, categoryName) {
@@ -309,11 +358,20 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
     ? board.categories.map((c) => ({ ...c })).sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
     : [];
   let tasks = Array.isArray(board.tasks)
-    ? board.tasks.map((t) => ({
-        ...t,
-        type: t.type === 'question' ? 'question' : 'task',
-        pendingSync: Boolean(t.pendingSync),
-      }))
+    ? board.tasks.map((t) => {
+        const cardType = t.type === 'question' ? 'question' : 'task';
+        const copy = {
+          ...t,
+          type: cardType,
+          pendingSync: Boolean(t.pendingSync),
+        };
+        if (cardType === 'task') {
+          copy.stage = normalizeStageValue(t.stage) || 'inbox';
+        } else {
+          delete copy.stage;
+        }
+        return copy;
+      })
     : [];
 
   const dedupedById = new Map();
@@ -384,6 +442,18 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
         );
         if (qCat) defaultCatId = qCat.id;
       }
+      const files = normalizeStringListValue(payload.files);
+      const acceptance = normalizeStringListValue(payload.acceptance);
+      const blastRadius = normalizeBlastRadiusValue(payload.blastRadius);
+      const verifyHint =
+        typeof payload.verifyHint === 'string' && payload.verifyHint.trim()
+          ? payload.verifyHint.trim()
+          : undefined;
+      const reviewNotes =
+        typeof payload.reviewNotes === 'string' && payload.reviewNotes.trim()
+          ? payload.reviewNotes.trim()
+          : undefined;
+      const stage = cardType === 'task' ? normalizeStageValue(payload.stage) || 'inbox' : undefined;
       const newTask = {
         id: newId,
         categoryId: resolveSnapshotCategoryId(categories, defaultCatId, defaultCatName),
@@ -397,6 +467,12 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
           ? { relatedTaskId: payload.relatedTaskId.trim() }
           : {}),
         priority: normalizePriorityValue(payload.priority) || 'normal',
+        ...(stage ? { stage } : {}),
+        ...(files ? { files } : {}),
+        ...(acceptance ? { acceptance } : {}),
+        ...(blastRadius ? { blastRadius } : {}),
+        ...(verifyHint ? { verifyHint } : {}),
+        ...(reviewNotes ? { reviewNotes } : {}),
         done: false,
         createdBy: 'human',
         updatedAt: op.createdAt || new Date().toISOString(),
@@ -438,10 +514,49 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
         task.type = payload.type;
         if (task.type === 'question') {
           task.answer = typeof task.answer === 'string' ? task.answer : '';
+          delete task.stage;
         } else {
           delete task.answer;
           delete task.relatedTaskId;
+          task.stage = normalizeStageValue(payload.stage) || task.stage || 'inbox';
         }
+      }
+      const nextStage = normalizeStageValue(payload.stage);
+      if (nextStage && task.type === 'task') {
+        task.stage = nextStage;
+      }
+      if (payload.files !== undefined) {
+        const nextFiles = payload.files === null ? undefined : normalizeStringListValue(payload.files);
+        if (nextFiles) task.files = nextFiles;
+        else delete task.files;
+      }
+      if (payload.acceptance !== undefined) {
+        const nextAcc =
+          payload.acceptance === null ? undefined : normalizeStringListValue(payload.acceptance);
+        if (nextAcc) task.acceptance = nextAcc;
+        else delete task.acceptance;
+      }
+      if (payload.blastRadius !== undefined) {
+        const nextBlast =
+          payload.blastRadius === null ? undefined : normalizeBlastRadiusValue(payload.blastRadius);
+        if (nextBlast) task.blastRadius = nextBlast;
+        else delete task.blastRadius;
+      }
+      if (payload.verifyHint !== undefined) {
+        const nextHint =
+          typeof payload.verifyHint === 'string' && payload.verifyHint.trim()
+            ? payload.verifyHint.trim()
+            : undefined;
+        if (nextHint) task.verifyHint = nextHint;
+        else delete task.verifyHint;
+      }
+      if (payload.reviewNotes !== undefined) {
+        const nextNotes =
+          typeof payload.reviewNotes === 'string' && payload.reviewNotes.trim()
+            ? payload.reviewNotes.trim()
+            : undefined;
+        if (nextNotes) task.reviewNotes = nextNotes;
+        else delete task.reviewNotes;
       }
       if (typeof payload.answer === 'string' && task.type === 'question') {
         task.answer = payload.answer.trim();
@@ -495,7 +610,7 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
   };
 }
 
-const QUESTION_PRIORITY_ORDER = { high: 0, normal: 1, low: 2 };
+const QUESTION_PRIORITY_ORDER = { high: 0, normal: 1, low: 2, hold: 3 };
 
 function questionSortRank(task) {
   if (task && task.done) return 2;

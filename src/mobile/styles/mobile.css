@@ -18,6 +18,8 @@
   --normal-bg: rgba(37, 99, 235, 0.12);
   --low: #059669;
   --low-bg: rgba(5, 150, 105, 0.12);
+  --hold: #475569;
+  --hold-bg: rgba(71, 85, 105, 0.14);
   --amber: #d97706;
   --amber-bg: rgba(217, 119, 6, 0.14);
   --success: #16a34a;
@@ -50,6 +52,8 @@
   --normal-bg: rgba(96, 165, 250, 0.16);
   --low: #34d399;
   --low-bg: rgba(52, 211, 153, 0.16);
+  --hold: #94a3b8;
+  --hold-bg: rgba(148, 163, 184, 0.18);
   --amber: #fbbf24;
   --amber-bg: rgba(251, 191, 36, 0.16);
   --success: #22c55e;
@@ -684,6 +688,8 @@ html, body {
 .task-card.prio-high::before { background: var(--high); }
 .task-card.prio-normal::before { background: var(--normal); }
 .task-card.prio-low::before { background: var(--low); }
+.task-card.prio-hold::before { background: var(--hold); }
+.task-card.prio-hold { opacity: 0.84; }
 
 .task-check-btn {
   width: 24px;
@@ -755,6 +761,7 @@ html, body {
 .meta-pill.prio-high { background: var(--high-bg); color: var(--high); }
 .meta-pill.prio-normal { background: var(--normal-bg); color: var(--normal); }
 .meta-pill.prio-low { background: var(--low-bg); color: var(--low); }
+.meta-pill.prio-hold { background: var(--hold-bg); color: var(--hold); }
 .meta-pill.project { background: var(--column); color: var(--text-secondary); }
 .meta-pill.agent { background: var(--accent-soft); color: var(--accent); }
 .meta-pill.cloud {
@@ -1153,6 +1160,12 @@ html, body {
   color: var(--low);
 }
 
+.choice-pill.active-hold {
+  background: var(--hold-bg);
+  border-color: var(--hold);
+  color: var(--hold);
+}
+
 .sheet-actions {
   display: flex;
   gap: 10px;
@@ -1248,4 +1261,128 @@ html, body {
   border-radius: 8px;
   cursor: pointer;
   flex-shrink: 0;
+}
+
+/* Workflow Stages, Quick Actions & Triage Details */
+.stage-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.stage-filter-bar::-webkit-scrollbar { display: none; }
+.stage-filter-pill {
+  padding: 5px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.meta-pill.stage-inbox { background: var(--column); color: var(--muted); }
+.meta-pill.stage-triaged { background: rgba(94, 106, 210, 0.14); color: var(--accent); }
+.meta-pill.stage-ready { background: var(--low-bg); color: var(--low); }
+.meta-pill.stage-in_progress { background: var(--normal-bg); color: var(--normal); }
+.meta-pill.stage-review { background: var(--amber-bg); color: var(--amber); }
+
+.choice-pill.active-stage-inbox { background: var(--column); border-color: var(--border-strong); color: var(--text); }
+.choice-pill.active-stage-triaged { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.choice-pill.active-stage-ready { background: var(--low-bg); border-color: var(--low); color: var(--low); }
+.choice-pill.active-stage-in_progress { background: var(--normal-bg); border-color: var(--normal); color: var(--normal); }
+.choice-pill.active-stage-review { background: var(--amber-bg); border-color: var(--amber); color: var(--amber); }
+
+.task-verify-preview {
+  font-size: 12px;
+  color: var(--amber);
+  background: var(--amber-bg);
+  padding: 5px 8px;
+  border-radius: 7px;
+  word-break: break-word;
+}
+
+.task-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.card-action-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.card-action-btn.is-ready {
+  background: var(--accent-soft);
+  border-color: rgba(94, 106, 210, 0.35);
+  color: var(--accent);
+}
+.card-action-btn.is-signoff {
+  background: var(--low-bg);
+  border-color: rgba(5, 150, 105, 0.35);
+  color: var(--low);
+}
+
+.sheet-workflow-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.triage-details {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  overflow: hidden;
+}
+.triage-details-summary {
+  padding: 9px 12px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.triage-details-body {
+  padding: 4px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.attachment-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.attachment-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.attachment-chip-name {
+  font-weight: 700;
+  color: var(--text);
+}
+.attachment-chip-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+.attachment-chip-summary {
+  color: var(--text-secondary);
 }

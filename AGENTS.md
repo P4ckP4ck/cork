@@ -1,15 +1,24 @@
 ## Project Backlog (cork)
 This project uses `cork` for tasks, bugs, ideas, and human clarifications:
-- **Active backlog:** `.cork/backlog.jsonc` (categories, open tasks, and question cards).
+- **Active backlog:** `.cork/backlog.jsonc` (categories, open tasks, workflow stages, and question cards).
 - **Archive:** `.cork/archive.json` (completed items — do **not** read proactively, only when explicitly asked).
-- **Prefer CLI commands** over editing JSONC directly (always inspect items with `cork list --json`, since plain `cork list` omits descriptions and answers):
-  - `cork list --json` — inspect active tasks & questions with full context and answers
-  - `cork add "<title>" -c "<category>" -p <low|normal|high> -d "<details>" --by agent` — log discovered bugs or follow-ups
-  - `cork ask "<question>" [-d "<context/options>"] [--for <taskId>] [-p <low|normal|high>] --by agent` — ask the user a clarifying question (placed in `Questions`)
-  - `cork update <id> [--title "..."] [--prio <low|normal|high>] [--cat "<category>"] [--desc "..."]` — update task details
-  - `cork done <id> --by agent` — proactively mark verified tasks or acted-on answered questions done (automatically completes & archives)
+- **Attachments:** `.cork/attachments/` (externalized context snapshots referenced by `attachments[]` — read only for the ticket you are actively triaging or implementing).
+- **Prefer CLI commands** over editing JSONC directly (always inspect items with `cork list --json`, since plain `cork list` omits descriptions, triage specs, and answers):
+  - `cork list --json` — inspect active tasks, `blockedBy`, and questions with full context and answers
+  - `cork list --stage inbox --json` — inspect raw untriaged captures
+  - `cork list --actionable --json` — inspect approved `stage: "ready"` tasks (excludes `hold` and blocked cards)
+  - `cork add "<title>" -c "<category>" -p <hold|low|normal|high> -d "<details>" [--attach <file>] --by agent` — log discovered bugs or follow-ups
+  - `cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state "..."] [--blast-ui "..."] [--blast-lifecycle "..."] [--verify "..."] --by agent` — record triage spec and move task to `triaged` (stays in current stage if blocked by an open question)
+  - `cork review <id> --notes "..." [--verify "..."] --by agent` — mark implementation ready for human verification (`stage: "review"`) without archiving
+  - `cork ask "<question>" [-d "<context/options>"] [--for <taskId>] [-p <hold|low|normal|high>] --by agent` — ask the user a clarifying question (placed in `Questions`)
+  - `cork update <id> [--title "..."] [--prio <hold|low|normal|high>] [--stage <inbox|triaged|ready|in_progress|review>] [--cat "<category>"] [--desc "..."]` — update task details
+  - `cork done <id> --by agent` — archives resolved/answered `type: "question"` cards; on `type: "task"` cards, moves to `review` unless `--force` is passed (human sign-off archives tasks)
+- **Two-phase Human ↔ Agent workflow:**
+  - **Triage pass (read-only):** inspect `cork list --stage inbox --json` and any `.cork/attachments/` snapshots on the ticket, map coupled `files`, `blastRadius`, `acceptance`, and `verifyHint`, then run `cork triage <id> ... --by agent` (or `cork ask ... --for <taskId> --by agent` if ambiguous). Do **not** implement `inbox` or `triaged` tasks until the human approves them to `ready`.
+  - **Execution pass:** pull only from `cork list --actionable --json` (`stage: "ready"`), move to `in_progress` if helpful (`cork move <id> in_progress`), inspect/update the pinned `files`, satisfy `acceptance`, and finish with `cork review <id> --notes "..." --verify "..." --by agent` so the human can playtest and sign off.
 - **Clarification & blocked-task workflow:**
   - Before starting work, inspect `type: "question"` cards via `cork list --json`.
+  - **Hold off** on any item with `priority: "hold"` ("On hold" — do **not** implement unless the user explicitly asks you to).
   - If a task needs a human decision or clarification, **do not guess** — post a question card with `cork ask ... --for <taskId> --by agent`, then **hold off** on that task and continue other unblocked work.
-  - Hold off on any task referenced by an unanswered question (`answer: ""`); never mark an unanswered question done.
+  - Hold off on any task with `blockedBy` non-empty (referenced by an unanswered question `answer: ""`); never mark an unanswered question done.
   - When a question card has a non-empty `answer`, apply the user's answer (update/execute the linked task), then archive the resolved question with `cork done <id> --by agent`.
