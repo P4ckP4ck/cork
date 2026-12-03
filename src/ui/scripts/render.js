@@ -101,6 +101,11 @@ function renderStageBadgeHtml(t) {
   return `<span class="badge badge-stage badge-stage-${esc(stage)}">${esc(formatStageLabel(stage))}</span>`;
 }
 
+function renderNeedsReviewBadgeHtml(t) {
+  if (isQuestion(t) || !t.needsReview) return '';
+  return `<span class="badge badge-needs-review" title="Requires human review before archiving">Needs review</span>`;
+}
+
 function renderQuickStageActionsHtml(t, isBlocked) {
   if (isQuestion(t) || t.done) return '';
   const stage = getTaskStage(t);
@@ -161,6 +166,7 @@ function renderQuickComposerHtml(catId, showTrigger) {
                      value="${esc(activeComposer.draft || '')}"
                      oninput="onQuickAddInput(this.value)"
                      onkeydown="onQuickAddKeydown(event)" />
+              ${!isQCat ? `<label class="quick-composer-check" title="Require human review before agent archives this task"><input type="checkbox" id="quick-add-needs-review" ${activeComposer.needsReview ? 'checked' : ''} onchange="setComposerNeedsReview(this.checked)" /><span>Needs review</span></label>` : ''}
               <div class="quick-composer-footer">
                 <div class="prio-mini-group">
                   <button type="button" class="prio-mini ${activeComposer.priority === 'hold' ? 'active-hold' : ''}" data-composer-prio="hold" title="Hold off — do not implement yet" onclick="setComposerPriority('hold')">On hold</button>
@@ -291,6 +297,7 @@ function renderBoardCardHtml(t, links, catName) {
           <button type="button" class="id-chip" title="Copy task ID"
                   onclick="event.stopPropagation(); copyTaskId('${esc(t.id)}')">${esc(t.id)}</button>
           ${renderStageBadgeHtml(t)}
+          ${renderNeedsReviewBadgeHtml(t)}
           ${catName ? `<span class="badge badge-cat">${esc(catName)}</span>` : ''}
           ${relationChipsHtml}
           ${attachCount > 0 ? `<span class="badge badge-attach" title="${attachCount} attachment(s)">${attachCount} file${attachCount === 1 ? '' : 's'}</span>` : ''}
@@ -478,6 +485,7 @@ function renderListView(container, search) {
                 </div>
                 <div class="list-row-meta">
                   ${renderStageBadgeHtml(t)}
+                  ${renderNeedsReviewBadgeHtml(t)}
                   ${relationChipsHtml}
                   ${renderQuickStageActionsHtml(t, isBlocked)}
                   <button type="button" class="badge badge-btn badge-${esc(t.priority)}" title="${t.priority === 'hold' ? 'On hold — do not implement yet (click to cycle)' : 'Click to cycle priority'}"
@@ -580,6 +588,7 @@ function renderTilesView(container, search) {
                   </div>
                   <span class="tile-icons">
                     ${statusBadgeHtml}
+                    ${!qMode && t.needsReview && stage !== 'review' ? renderNeedsReviewBadgeHtml(t) : ''}
                     ${t.createdBy === 'agent' ? `<span class="tile-agent-badge" title="Created by agent">${AGENT_ICON_SVG}</span>` : ''}
                     ${t.description ? `<span title="Has description">${DESC_ICON_SVG}</span>` : ''}
                   </span>
@@ -721,6 +730,7 @@ function renderArchive() {
       !q ||
       (t.title || '').toLowerCase().includes(q) ||
       (t.description || '').toLowerCase().includes(q) ||
+      (t.reviewNotes || '').toLowerCase().includes(q) ||
       (t.answer || '').toLowerCase().includes(q) ||
       (t.relatedTaskId || '').toLowerCase().includes(q) ||
       (t.categoryName || '').toLowerCase().includes(q) ||
@@ -752,6 +762,7 @@ function renderArchive() {
             ${isQ && t.relatedTaskId ? `<span class="archive-rel-tag">for ${esc(t.relatedTaskId)}</span>` : ''}
           </div>
           ${t.description ? `<div class="archive-desc">${esc(t.description)}</div>` : ''}
+          ${!isQ && t.reviewNotes ? `<div class="archive-review-notes"><strong>Notes:</strong> ${esc(t.reviewNotes)}</div>` : ''}
           ${isQ && t.answer ? `<div class="archive-answer"><strong>Answer:</strong> ${esc(t.answer)}</div>` : ''}
         </td>
         <td>${esc(t.categoryName)}</td>
@@ -804,6 +815,7 @@ function renderTilePopoverContent(task) {
       <div class="tile-popover-badges">
         <button type="button" class="id-chip" title="Copy task ID" onclick="copyTaskId('${esc(task.id)}')">${esc(task.id)}</button>
         ${renderStageBadgeHtml(task)}
+        ${renderNeedsReviewBadgeHtml(task)}
         ${relationChipsHtml}
         <button type="button" class="badge badge-btn badge-${esc(task.priority)}" title="${task.priority === 'hold' ? 'On hold — do not implement yet (click to cycle)' : 'Click to cycle priority'}" onclick="cyclePriority('${esc(task.id)}')">${esc(formatPriorityLabel(task.priority))}</button>
         ${cat ? `<span class="tile-popover-cat">${esc(cat.name)}</span>` : ''}

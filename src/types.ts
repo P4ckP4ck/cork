@@ -32,6 +32,7 @@ export interface Task {
   relatedTaskId?: string;
   priority: Priority;
   stage?: TaskStage;
+  needsReview?: boolean;
   files?: string[];
   acceptance?: string[];
   blastRadius?: TaskBlastRadius;
@@ -61,6 +62,7 @@ export interface ArchivedTask {
   relatedTaskId?: string;
   priority: Priority;
   stage?: TaskStage;
+  needsReview?: boolean;
   files?: string[];
   acceptance?: string[];
   blastRadius?: TaskBlastRadius;
@@ -138,6 +140,7 @@ export interface AddTaskOpPayload {
   categoryName?: string;
   priority?: Priority;
   stage?: TaskStage;
+  needsReview?: boolean;
   description?: string;
   answer?: string;
   relatedTaskId?: string;
@@ -154,6 +157,7 @@ export interface UpdateTaskOpPayload {
   description?: string;
   priority?: Priority;
   stage?: TaskStage;
+  needsReview?: boolean;
   categoryId?: string;
   categoryName?: string;
   done?: boolean;

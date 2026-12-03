@@ -367,8 +367,11 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
         };
         if (cardType === 'task') {
           copy.stage = normalizeStageValue(t.stage) || 'inbox';
+          if (t.needsReview === true) copy.needsReview = true;
+          else delete copy.needsReview;
         } else {
           delete copy.stage;
+          delete copy.needsReview;
         }
         return copy;
       })
@@ -468,6 +471,7 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
           : {}),
         priority: normalizePriorityValue(payload.priority) || 'normal',
         ...(stage ? { stage } : {}),
+        ...(cardType === 'task' && payload.needsReview === true ? { needsReview: true } : {}),
         ...(files ? { files } : {}),
         ...(acceptance ? { acceptance } : {}),
         ...(blastRadius ? { blastRadius } : {}),
@@ -515,6 +519,7 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
         if (task.type === 'question') {
           task.answer = typeof task.answer === 'string' ? task.answer : '';
           delete task.stage;
+          delete task.needsReview;
         } else {
           delete task.answer;
           delete task.relatedTaskId;
@@ -524,6 +529,10 @@ function mergeSnapshotWithOps(snapshot, relayOps, outboxOps) {
       const nextStage = normalizeStageValue(payload.stage);
       if (nextStage && task.type === 'task') {
         task.stage = nextStage;
+      }
+      if (typeof payload.needsReview === 'boolean' && task.type === 'task') {
+        if (payload.needsReview) task.needsReview = true;
+        else delete task.needsReview;
       }
       if (payload.files !== undefined) {
         const nextFiles = payload.files === null ? undefined : normalizeStringListValue(payload.files);

@@ -92,6 +92,7 @@ function createMockElement(id = '') {
   const el = {
     id,
     value: '',
+    checked: false,
     textContent: '',
     title: '',
     className: '',
@@ -493,7 +494,7 @@ describe('cork core test suite', () => {
     });
 
     const cliPath = path.join(repoRoot, 'dist', 'cli.js');
-    execFileSync(process.execPath, [cliPath, 'done', taskForCliDone.id, '--by', 'agent', '--force'], {
+    execFileSync(process.execPath, [cliPath, 'done', taskForCliDone.id, '--by', 'agent'], {
       cwd: tempDir,
       env: { ...process.env, CORK_HOME: tempCorkHome },
       encoding: 'utf-8',
@@ -2200,7 +2201,7 @@ describe('cork core test suite', () => {
     }
   });
 
-  it('triage workflow: stage transitions, --actionable filter, blockedBy, and --by agent sign-off guardrail', () => {
+  it('triage workflow: stage transitions, --actionable filter, blockedBy, and opt-in needsReview gate', () => {
     const cliDir = createProjectDir('triage-cli-');
     const cliPath = path.join(repoRoot, 'dist', 'cli.js');
     const runCli = (args) =>
@@ -2305,7 +2306,32 @@ describe('cork core test suite', () => {
     assert.equal(movedIp.stage, 'in_progress');
     assert.equal(JSON.parse(runCli(['list', '--actionable', '--json'])).tasks.length, 0);
 
-    // 7. cork done --by agent on task routes to review instead of archiving and prints clear stderr message
+    // 7. Regular task WITHOUT needsReview: cork done --by agent archives directly and saves --notes
+    const directTask = JSON.parse(
+      runCli(['add', 'Direct agent archive task', '-c', 'Backlog', '--stage', 'ready'])
+    );
+    assert.equal(directTask.needsReview, undefined);
+    const directDone = JSON.parse(
+      runCli(['done', directTask.id, '--by', 'agent', '--notes', 'Auto verified'])
+    );
+    assert.equal(directDone.completedBy, 'agent');
+    assert.equal(directDone.reviewNotes, 'Auto verified');
+    const storage = new BoardStorage(cliDir);
+    assert.equal(
+      storage.readBoard().tasks.some((t) => t.id === directTask.id),
+      false
+    );
+    assert.equal(
+      storage.readArchive().archived.some((t) => t.id === directTask.id && t.reviewNotes === 'Auto verified'),
+      true
+    );
+
+    // 7b. Opt-in needsReview gate: flag task via --needs-review, verify plain list badge, and test agent routing to review
+    const flagged = JSON.parse(runCli(['update', added.id, '--needs-review']));
+    assert.equal(flagged.needsReview, true);
+    const plainList = runCli(['list']);
+    assert.ok(plainList.includes('[NEEDS REVIEW]'));
+
     const guardRes = spawnSync(
       process.execPath,
       [cliPath, 'done', added.id, '--by', 'agent', '--notes', 'Fixed damping constant'],
@@ -2316,14 +2342,14 @@ describe('cork core test suite', () => {
       }
     );
     assert.equal(guardRes.status, 0);
-    assert.ok(guardRes.stderr.includes('human sign-off archives tasks'));
+    assert.ok(guardRes.stderr.includes('needsReview'));
     const guarded = JSON.parse(guardRes.stdout);
     assert.equal(guarded.stage, 'review');
     assert.equal(guarded.done, false);
+    assert.equal(guarded.needsReview, true);
     assert.equal(guarded.reviewNotes, 'Fixed damping constant');
 
     // Task must still be in active backlog, NOT archive
-    const storage = new BoardStorage(cliDir);
     assert.equal(
       storage.readBoard().tasks.some((t) => t.id === added.id && t.stage === 'review'),
       true
@@ -2350,9 +2376,10 @@ describe('cork core test suite', () => {
       true
     );
 
-    // 9. Human sign-off (default without --by agent) archives the task and preserves metadata
+    // 9. Human sign-off (default without --by agent) archives the task and preserves metadata & needsReview
     const signedOff = JSON.parse(runCli(['done', added.id]));
     assert.equal(signedOff.stage, 'review');
+    assert.equal(signedOff.needsReview, true);
     assert.equal(signedOff.reviewNotes, 'Verified with unit test');
     assert.equal(
       storage.readBoard().tasks.some((t) => t.id === added.id),
@@ -2360,13 +2387,28 @@ describe('cork core test suite', () => {
     );
     const archivedTask = storage.readArchive().archived.find((t) => t.id === added.id);
     assert.ok(archivedTask);
+    assert.equal(archivedTask.needsReview, true);
     assert.deepEqual(archivedTask.files, ['src/wheel.ts', 'src/state.ts']);
 
-    // Reopen preserves stage and metadata
+    // Reopen preserves stage, needsReview, and metadata
     const reopened = storage.reopenTask(added.id);
     assert.ok(reopened);
     assert.equal(reopened.stage, 'review');
+    assert.equal(reopened.needsReview, true);
     assert.deepEqual(reopened.files, ['src/wheel.ts', 'src/state.ts']);
+
+    // Clearing needsReview with --no-needs-review omits the field and allows direct agent done; --force also overrides
+    const unflagged = JSON.parse(runCli(['update', added.id, '--no-needs-review']));
+    assert.equal('needsReview' in unflagged, false);
+    const forcedTask = JSON.parse(
+      runCli(['add', 'Forced override task', '-c', 'Backlog', '--stage', 'ready', '--needs-review'])
+    );
+    assert.equal(forcedTask.needsReview, true);
+    runCli(['done', forcedTask.id, '--by', 'agent', '--force']);
+    assert.equal(
+      storage.readArchive().archived.some((t) => t.id === forcedTask.id),
+      true
+    );
   });
 
   it('attachments & legacy compatibility: CLI --attach, HTTP snapshot/upload/download, traversal rejection, and legacy board loading', async () => {
@@ -2453,11 +2495,13 @@ describe('cork core test suite', () => {
           category: 'Bugs',
           priority: 'high',
           stage: 'inbox',
+          needsReview: true,
           snapshot: { fps: 12, scene: 'finale_wheel', error: 'NaN velocity' },
           snapshotSummary: 'Auto-captured game state',
         },
       });
       assert.equal(postRes.status, 201);
+      assert.equal(postRes.data.needsReview, true);
       assert.equal(postRes.data.attachments.length, 1);
       assert.equal(postRes.data.attachments[0].name, 'context.json');
       assert.equal(
@@ -2496,11 +2540,12 @@ describe('cork core test suite', () => {
       assert.equal(mpData.attachment.name, 'notes.txt');
       assert.equal(mpData.attachment.summary, 'Playtest log');
 
-      // PATCH stage and triage fields
+      // PATCH stage, needsReview, and triage fields
       const patchRes = await requestJson(`${srv.url}/api/tasks/${postRes.data.id}`, {
         method: 'PATCH',
         body: {
           stage: 'ready',
+          needsReview: false,
           files: ['src/physics.ts'],
           acceptance: ['No NaN velocity'],
           verifyHint: '--preset=finale_wheel',
@@ -2508,6 +2553,7 @@ describe('cork core test suite', () => {
       });
       assert.equal(patchRes.status, 200);
       assert.equal(patchRes.data.stage, 'ready');
+      assert.equal('needsReview' in patchRes.data, false);
       assert.deepEqual(patchRes.data.files, ['src/physics.ts']);
 
       // Oversized payload > 5MB rejected with 413
@@ -2542,6 +2588,7 @@ describe('cork core test suite', () => {
         description: 'Spec mapped',
         priority: 'normal',
         stage: 'triaged',
+        needsReview: true,
         files: ['src/a.ts'],
         acceptance: ['npm test'],
         blastRadius: { state: 'store', ui: 'panel' },
@@ -2631,6 +2678,28 @@ describe('cork core test suite', () => {
             },
           };
         }
+        if (parsed.pathname === '/api/archive') {
+          return {
+            status: 200,
+            body: {
+              archived: [
+                {
+                  id: 't-99',
+                  categoryId: 'cat-backlog',
+                  categoryName: 'Backlog',
+                  type: 'task',
+                  title: 'Completed agent task',
+                  description: '',
+                  reviewNotes: 'All 12 tests passed',
+                  priority: 'normal',
+                  createdBy: 'human',
+                  completedBy: 'agent',
+                  completedAt: '2026-12-01T10:00:00.000Z',
+                },
+              ],
+            },
+          };
+        }
         if (parsed.pathname === '/api/agent-instructions') {
           return { status: 200, body: { projectDir: projPath, snippet: AGENT_SNIPPET, targets: [] } };
         }
@@ -2647,6 +2716,10 @@ describe('cork core test suite', () => {
           patchCalls.push({ tid, body });
           const task = uiTasks.find((t) => t.id === tid);
           if (task && body.stage) task.stage = body.stage;
+          if (task && typeof body.needsReview === 'boolean') {
+            if (body.needsReview) task.needsReview = true;
+            else delete task.needsReview;
+          }
           return { status: 200, body: task || {} };
         }
         return { status: 404, body: { error: 'Not found' } };
@@ -2656,6 +2729,7 @@ describe('cork core test suite', () => {
     await flush();
     const boardEl = harness.getEl('board-view');
     assert.ok(boardEl.innerHTML.includes('badge-stage-triaged'));
+    assert.ok(boardEl.innerHTML.includes('badge-needs-review'));
     assert.ok(boardEl.innerHTML.includes('Approve → Ready'));
     assert.ok(boardEl.innerHTML.includes('Sign Off &amp; Archive'));
     assert.ok(boardEl.innerHTML.includes('Send Back → Ready'));
@@ -2685,19 +2759,40 @@ describe('cork core test suite', () => {
     await harness.exports.signOffAndArchiveTask('t-102');
     assert.deepEqual(archiveCalls, ['t-102']);
 
-    // Edit modal renders triage fields & attachments
+    // Edit modal renders triage fields, needsReview toggle & attachments
     harness.exports.openEditModal('t-101');
+    assert.equal(harness.getEl('edit-needs-review').checked, true);
     assert.equal(harness.getEl('edit-files').value, 'src/a.ts');
     assert.equal(harness.getEl('edit-acceptance').value, 'npm test');
     assert.equal(harness.getEl('edit-blast-state').value, 'store');
     assert.ok(harness.getEl('modal-attachments-list').innerHTML.includes('context.json'));
 
-    // AGENT_SNIPPET documents two-phase workflow and disk paths
+    harness.exports.openEditModal('t-103');
+    assert.equal(harness.getEl('edit-needs-review').checked, false);
+    harness.getEl('edit-needs-review').checked = true;
+    await harness.exports.saveTaskModal();
+    assert.equal(patchCalls.at(-1).tid, 't-103');
+    assert.equal(patchCalls.at(-1).body.needsReview, true);
+
+    // Detail pane syncs and saves needsReview toggle
+    harness.exports.openDetailPane('t-103');
+    assert.equal(harness.getEl('dp-needs-review').checked, true);
+    harness.getEl('dp-needs-review').checked = false;
+    await harness.exports.saveDetailPane();
+    assert.equal(patchCalls.at(-1).tid, 't-103');
+    assert.equal(patchCalls.at(-1).body.needsReview, false);
+
+    // Archive renders reviewNotes when present
+    await harness.exports.loadArchive();
+    assert.ok(harness.getEl('archive-tbody').innerHTML.includes('All 12 tests passed'));
+
+    // AGENT_SNIPPET documents two-phase workflow, opt-in needsReview gate, and disk paths
     assert.ok(AGENT_SNIPPET.includes('.cork/backlog.jsonc'));
     assert.ok(AGENT_SNIPPET.includes('.cork/archive.json'));
     assert.ok(AGENT_SNIPPET.includes('.cork/attachments/'));
     assert.ok(AGENT_SNIPPET.includes('cork triage'));
     assert.ok(AGENT_SNIPPET.includes('cork list --actionable --json'));
     assert.ok(AGENT_SNIPPET.includes('cork review'));
+    assert.ok(AGENT_SNIPPET.includes('needsReview'));
   });
 });

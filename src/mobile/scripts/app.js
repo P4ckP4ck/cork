@@ -347,6 +347,7 @@
       originalCategoryId: task.categoryId,
       originalPriority: task.priority || 'normal',
       originalStage: stage,
+      originalNeedsReview: Boolean(task.needsReview),
       originalType: isQ ? 'question' : 'task',
       originalAnswer: task.answer || '',
       originalRelatedTaskId: task.relatedTaskId || '',
@@ -362,6 +363,7 @@
       categoryId: task.categoryId,
       priority: task.priority || 'normal',
       stage,
+      needsReview: Boolean(task.needsReview),
       type: isQ ? 'question' : 'task',
       answer: task.answer || '',
       relatedTaskId: task.relatedTaskId || '',
@@ -568,6 +570,7 @@
         : '') +
       '      <div class="task-meta">' +
       (stage ? '<span class="meta-pill stage-' + esc(stage) + '">' + esc(formatStageLabel(stage)) + '</span>' : '') +
+      (!isQ && task.needsReview ? '<span class="meta-pill needs-review">Needs review</span>' : '') +
       '        <span class="meta-pill prio-' + esc(prio) + '">' + esc(formatPriorityLabel(prio)) + '</span>' +
       (isQ
         ? '<span class="meta-pill ' +
@@ -1391,6 +1394,14 @@
           .join('') +
         '    </div>' +
         '  </div>' +
+        (!isQ
+          ? '  <div class="field-group">' +
+            '    <label class="toggle-check-row" for="qa-needs-review">' +
+            '      <input id="qa-needs-review" type="checkbox"' + (activeSheet.needsReview ? ' checked' : '') + ' />' +
+            '      <span>Require human review before archiving</span>' +
+            '    </label>' +
+            '  </div>'
+          : '') +
         '  <div class="field-group">' +
         '    <label class="field-label" for="qa-desc">Details (optional)</label>' +
         '    <textarea id="qa-desc" class="textarea" placeholder="Extra context for you or your agent...">' + esc(activeSheet.description || '') + '</textarea>' +
@@ -1599,6 +1610,14 @@
           .join('') +
         '    </div>' +
         '  </div>' +
+        (!isQ
+          ? '  <div class="field-group">' +
+            '    <label class="toggle-check-row" for="ed-needs-review">' +
+            '      <input id="ed-needs-review" type="checkbox"' + (activeSheet.needsReview ? ' checked' : '') + ' />' +
+            '      <span>Require human review before archiving</span>' +
+            '    </label>' +
+            '  </div>'
+          : '') +
         '  <div class="field-group">' +
         '    <label class="field-label" for="ed-desc">' + (isQ ? 'Agent Context' : 'Description') + '</label>' +
         '    <textarea id="ed-desc" class="textarea">' + esc(activeSheet.description) + '</textarea>' +
@@ -2047,6 +2066,10 @@
       activeSheet.relatedTaskId = el.value;
     } else if (el.id === 'ed-related' && activeSheet && activeSheet.kind === 'edit') {
       activeSheet.relatedTaskId = el.value;
+    } else if (el.id === 'qa-needs-review' && activeSheet && activeSheet.kind === 'quick-add') {
+      activeSheet.needsReview = Boolean(el.checked);
+    } else if (el.id === 'ed-needs-review' && activeSheet && activeSheet.kind === 'edit') {
+      activeSheet.needsReview = Boolean(el.checked);
     }
   });
 
@@ -2148,6 +2171,7 @@
           categoryName: catObj ? catObj.name : undefined,
           priority: parsed.priority,
           description: (activeSheet.description || '').trim(),
+          ...(cardType === 'task' && activeSheet.needsReview ? { needsReview: true } : {}),
           ...(cardType === 'question' && activeSheet.relatedTaskId
             ? { relatedTaskId: activeSheet.relatedTaskId }
             : {}),
@@ -2205,6 +2229,10 @@
       } else {
         if ((activeSheet.stage || 'inbox') !== (activeSheet.originalStage || 'inbox')) {
           payload.stage = activeSheet.stage || 'inbox';
+          changed = true;
+        }
+        if (Boolean(activeSheet.needsReview) !== Boolean(activeSheet.originalNeedsReview)) {
+          payload.needsReview = Boolean(activeSheet.needsReview);
           changed = true;
         }
         if ((activeSheet.filesText || '') !== (activeSheet.originalFilesText || '')) {
@@ -2322,6 +2350,7 @@
         relatedTaskId: '',
         title: '',
         priority: 'normal',
+        needsReview: false,
         description: '',
       };
       renderSheet();

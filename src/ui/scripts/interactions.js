@@ -189,10 +189,15 @@ function openComposer(categoryId) {
     collapsedCategories.delete(categoryId);
     saveCollapsedCategories();
   }
-  activeComposer = { categoryId, priority: 'normal', draft: '' };
+  activeComposer = { categoryId, priority: 'normal', draft: '', needsReview: false };
   renderBoard();
   const input = document.getElementById('quick-add-input');
   if (input) input.focus();
+}
+
+function setComposerNeedsReview(checked) {
+  if (!activeComposer) return;
+  activeComposer.needsReview = Boolean(checked);
 }
 
 function closeComposer() {
@@ -248,12 +253,23 @@ async function submitQuickAdd() {
   const categoryId = activeComposer.categoryId;
   const cat = state.board.categories.find((c) => c.id === categoryId);
   const type = isQuestionsCategory(cat) ? 'question' : 'task';
+  const needsReview = type === 'task' && Boolean(activeComposer.needsReview);
   activeComposer.draft = '';
+  activeComposer.needsReview = false;
   if (input) input.value = '';
+  const nrCheck = document.getElementById('quick-add-needs-review');
+  if (nrCheck) nrCheck.checked = false;
 
   const created = await api(withProject('/api/tasks'), {
     method: 'POST',
-    body: JSON.stringify({ title, categoryId, priority, description: '', type }),
+    body: JSON.stringify({
+      title,
+      categoryId,
+      priority,
+      description: '',
+      type,
+      ...(needsReview ? { needsReview: true } : {}),
+    }),
   });
 
   showToast(`Added ${created.id}`);
@@ -270,9 +286,10 @@ function openModalFromComposer() {
   const catId = activeComposer.categoryId;
   const cat = state.board.categories.find((c) => c.id === catId);
   const type = isQuestionsCategory(cat) ? 'question' : 'task';
+  const needsReview = type === 'task' && Boolean(activeComposer.needsReview);
   activeComposer = null;
   renderBoard();
-  openCreateModal(catId, { title, priority, type });
+  openCreateModal(catId, { title, priority, type, needsReview });
 }
 
 /* Task Drag & Drop Reordering */
@@ -974,6 +991,8 @@ function syncCardTypeFieldsUi(cfg, type) {
   if (relField) relField.style.display = isQ ? 'flex' : 'none';
   const stageField = cfg.stageFieldId ? document.getElementById(cfg.stageFieldId) : null;
   if (stageField) stageField.style.display = isQ ? 'none' : 'flex';
+  const needsReviewField = cfg.needsReviewFieldId ? document.getElementById(cfg.needsReviewFieldId) : null;
+  if (needsReviewField) needsReviewField.style.display = isQ ? 'none' : 'flex';
   const triageDetails = cfg.triageDetailsId ? document.getElementById(cfg.triageDetailsId) : null;
   if (triageDetails) triageDetails.style.display = isQ ? 'none' : 'block';
   const ansField = document.getElementById(cfg.answerFieldId);
@@ -1028,6 +1047,7 @@ function setDetailPaneType(type, markDirty = true) {
       typeDataAttr: 'dpType',
       relatedFieldId: 'dp-related-field',
       stageFieldId: 'dp-stage-field',
+      needsReviewFieldId: 'dp-needs-review-field',
       triageDetailsId: 'dp-triage-details',
       answerFieldId: 'dp-answer-field',
       titleLabelId: 'dp-title-label',
@@ -1081,6 +1101,8 @@ function syncDetailPaneFromTask(task) {
 
   const stageEl = document.getElementById('dp-stage');
   if (stageEl) stageEl.value = getTaskStage(task) || 'inbox';
+  const nrEl = document.getElementById('dp-needs-review');
+  if (nrEl) nrEl.checked = Boolean(task.needsReview);
 
   const blast = task.blastRadius || {};
   const verifyEl = document.getElementById('dp-verify-hint');
@@ -1184,6 +1206,7 @@ async function saveDetailPane() {
   } else {
     const stageEl = document.getElementById('dp-stage');
     if (stageEl && stageEl.value) payload.stage = stageEl.value;
+    payload.needsReview = Boolean(document.getElementById('dp-needs-review')?.checked);
     const filesArr = parseLinesInput(document.getElementById('dp-files')?.value || '');
     const accArr = parseLinesInput(document.getElementById('dp-acceptance')?.value || '');
     const blast = {};
@@ -1361,6 +1384,7 @@ function setModalType(type) {
       typeDataAttr: 'type',
       relatedFieldId: 'edit-related-field',
       stageFieldId: 'edit-stage-field',
+      needsReviewFieldId: 'edit-needs-review-field',
       triageDetailsId: 'modal-triage-details',
       answerFieldId: 'edit-answer-field',
       titleLabelId: 'edit-title-label',
@@ -1413,6 +1437,8 @@ function openCreateModal(categoryId, preset = {}) {
   if (ansEl) ansEl.value = preset.answer || '';
   const stageEl = document.getElementById('edit-stage');
   if (stageEl) stageEl.value = preset.stage || 'inbox';
+  const nrEl = document.getElementById('edit-needs-review');
+  if (nrEl) nrEl.checked = Boolean(preset.needsReview);
   const verifyEl = document.getElementById('edit-verify-hint');
   const notesEl = document.getElementById('edit-review-notes');
   const filesEl = document.getElementById('edit-files');
@@ -1462,6 +1488,8 @@ function openEditModal(id) {
 
   const stageEl = document.getElementById('edit-stage');
   if (stageEl) stageEl.value = getTaskStage(task) || 'inbox';
+  const nrEl = document.getElementById('edit-needs-review');
+  if (nrEl) nrEl.checked = Boolean(task.needsReview);
   const blast = task.blastRadius || {};
   const verifyEl = document.getElementById('edit-verify-hint');
   const notesEl = document.getElementById('edit-review-notes');
@@ -1550,6 +1578,7 @@ async function saveTaskModal() {
   } else {
     const stageEl = document.getElementById('edit-stage');
     if (stageEl && stageEl.value) payload.stage = stageEl.value;
+    const nrChecked = Boolean(document.getElementById('edit-needs-review')?.checked);
     const filesArr = parseLinesInput(document.getElementById('edit-files')?.value || '');
     const accArr = parseLinesInput(document.getElementById('edit-acceptance')?.value || '');
     const blast = {};
@@ -1562,12 +1591,14 @@ async function saveTaskModal() {
     const vh = (document.getElementById('edit-verify-hint')?.value || '').trim();
     const rn = (document.getElementById('edit-review-notes')?.value || '').trim();
     if (id) {
+      payload.needsReview = nrChecked;
       payload.files = filesArr.length > 0 ? filesArr : null;
       payload.acceptance = accArr.length > 0 ? accArr : null;
       payload.blastRadius = Object.keys(blast).length > 0 ? blast : null;
       payload.verifyHint = vh || null;
       payload.reviewNotes = rn || null;
     } else {
+      if (nrChecked) payload.needsReview = true;
       if (filesArr.length > 0) payload.files = filesArr;
       if (accArr.length > 0) payload.acceptance = accArr;
       if (Object.keys(blast).length > 0) payload.blastRadius = blast;

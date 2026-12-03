@@ -82,6 +82,28 @@ main#board-view.view-pipeline {
   border-color: rgba(5, 150, 105, 0.35);
   color: var(--low);
 }
+.badge-needs-review {
+  background: var(--amber-bg);
+  color: var(--amber);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+}
+.quick-composer-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.quick-composer-check input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  accent-color: var(--amber);
+  cursor: pointer;
+  margin: 0;
+}
 
 .bucket {
   flex: 2 1 340px;
@@ -1192,6 +1214,16 @@ main#board-view.view-tiles {
   border-radius: 5px;
   background: var(--low-bg);
   color: var(--text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.archive-review-notes {
+  margin-top: 4px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: var(--column);
+  color: var(--text-secondary);
   font-size: 12px;
   overflow-wrap: anywhere;
   word-break: break-word;

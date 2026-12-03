@@ -7,15 +7,15 @@ This project uses `cork` for tasks, bugs, ideas, and human clarifications:
   - `cork list --json` — inspect active tasks, `blockedBy`, and questions with full context and answers
   - `cork list --stage inbox --json` — inspect raw untriaged captures
   - `cork list --actionable --json` — inspect approved `stage: "ready"` tasks (excludes `hold` and blocked cards)
-  - `cork add "<title>" -c "<category>" -p <hold|low|normal|high> -d "<details>" [--attach <file>] --by agent` — log discovered bugs or follow-ups
-  - `cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state "..."] [--blast-ui "..."] [--blast-lifecycle "..."] [--verify "..."] --by agent` — record triage spec and move task to `triaged` (stays in current stage if blocked by an open question)
-  - `cork review <id> --notes "..." [--verify "..."] --by agent` — mark implementation ready for human verification (`stage: "review"`) without archiving
+  - `cork add "<title>" -c "<category>" -p <hold|low|normal|high> [-d "<details>"] [--needs-review] [--attach <file>] --by agent` — log discovered bugs or follow-ups
+  - `cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state "..."] [--blast-ui "..."] [--blast-lifecycle "..."] [--verify "..."] [--needs-review|--no-needs-review] --by agent` — record triage spec and move task to `triaged` (stays in current stage if blocked by an open question)
+  - `cork review <id> --notes "..." [--verify "..."] --by agent` — optional: move a task to `stage: "review"` without archiving when manual/visual verification is needed (or when flagged `needsReview: true`)
   - `cork ask "<question>" [-d "<context/options>"] [--for <taskId>] [-p <hold|low|normal|high>] --by agent` — ask the user a clarifying question (placed in `Questions`)
-  - `cork update <id> [--title "..."] [--prio <hold|low|normal|high>] [--stage <inbox|triaged|ready|in_progress|review>] [--cat "<category>"] [--desc "..."]` — update task details
-  - `cork done <id> --by agent` — archives resolved/answered `type: "question"` cards; on `type: "task"` cards, moves to `review` unless `--force` is passed (human sign-off archives tasks)
+  - `cork update <id> [--title "..."] [--prio <hold|low|normal|high>] [--stage <inbox|triaged|ready|in_progress|review>] [--needs-review|--no-needs-review] [--cat "<category>"] [--desc "..."]` — update task details
+  - `cork done <id> [--notes "..."] --by agent` — archives resolved/answered `type: "question"` cards and regular `type: "task"` cards directly (storing optional `--notes` in the archive); tasks flagged `needsReview: true` are automatically routed to `stage: "review"` for human sign-off unless `--force` is passed
 - **Two-phase Human ↔ Agent workflow:**
   - **Triage pass (read-only):** inspect `cork list --stage inbox --json` and any `.cork/attachments/` snapshots on the ticket, map coupled `files`, `blastRadius`, `acceptance`, and `verifyHint`, then run `cork triage <id> ... --by agent` (or `cork ask ... --for <taskId> --by agent` if ambiguous). Do **not** implement `inbox` or `triaged` tasks until the human approves them to `ready`.
-  - **Execution pass:** pull only from `cork list --actionable --json` (`stage: "ready"`), move to `in_progress` if helpful (`cork move <id> in_progress`), inspect/update the pinned `files`, satisfy `acceptance`, and finish with `cork review <id> --notes "..." --verify "..." --by agent` so the human can playtest and sign off.
+  - **Execution pass:** pull only from `cork list --actionable --json` (`stage: "ready"`), move to `in_progress` if helpful (`cork move <id> in_progress`), inspect/update the pinned `files`, satisfy `acceptance`, and finish with `cork done <id> --notes "..." --by agent` (archives directly by default; automatically routes to `review` when `needsReview: true`, or call `cork review <id> --notes "..." --verify "..." --by agent` explicitly when manual verification is needed).
 - **Clarification & blocked-task workflow:**
   - Before starting work, inspect `type: "question"` cards via `cork list --json`.
   - **Hold off** on any item with `priority: "hold"` ("On hold" — do **not** implement unless the user explicitly asks you to).

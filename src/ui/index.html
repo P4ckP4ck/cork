@@ -220,6 +220,12 @@
               <button type="button" class="seg-btn" data-dp-prio="high" onclick="setDetailPanePriority('high')">High</button>
             </div>
           </div>
+          <div class="field" id="dp-needs-review-field">
+            <label class="review-gate-toggle" for="dp-needs-review" title="When checked, agents move this task to Review for your sign-off instead of archiving it directly">
+              <input type="checkbox" id="dp-needs-review" onchange="markDetailPaneDirty()" />
+              <span>Require human review before archiving</span>
+            </label>
+          </div>
           <div class="field" id="dp-answer-field" style="display:none;">
             <label for="dp-answer">Your answer</label>
             <textarea id="dp-answer" rows="4" style="resize:vertical;" placeholder="Write your clarification or decision for the agent..." oninput="markDetailPaneDirty()"></textarea>
@@ -360,6 +366,12 @@
           <button type="button" class="seg-btn active-normal" data-prio="normal" onclick="setModalPriority('normal')">Normal</button>
           <button type="button" class="seg-btn" data-prio="high" onclick="setModalPriority('high')">High</button>
         </div>
+      </div>
+      <div class="field" id="edit-needs-review-field">
+        <label class="review-gate-toggle" for="edit-needs-review" title="When checked, agents move this task to Review for your sign-off instead of archiving it directly">
+          <input type="checkbox" id="edit-needs-review" />
+          <span>Require human review before archiving</span>
+        </label>
       </div>
       <div class="field" id="edit-answer-field" style="display:none;">
         <label for="edit-answer">Your answer</label>

@@ -1285,6 +1285,32 @@ html, body {
 .meta-pill.stage-ready { background: var(--low-bg); color: var(--low); }
 .meta-pill.stage-in_progress { background: var(--normal-bg); color: var(--normal); }
 .meta-pill.stage-review { background: var(--amber-bg); color: var(--amber); }
+.meta-pill.needs-review {
+  background: var(--amber-bg);
+  color: var(--amber);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+}
+
+.toggle-check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.toggle-check-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--amber);
+  flex-shrink: 0;
+  margin: 0;
+}
 
 .choice-pill.active-stage-inbox { background: var(--column); border-color: var(--border-strong); color: var(--text); }
 .choice-pill.active-stage-triaged { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }

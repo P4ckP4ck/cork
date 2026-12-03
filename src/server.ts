@@ -1192,6 +1192,7 @@ export async function startServer(
                 : undefined,
           priority: normalizePriority(body.priority) ?? 'normal',
           stage,
+          needsReview: body.needsReview === true ? true : undefined,
           description: typeof body.description === 'string' ? body.description : '',
           answer: typeof body.answer === 'string' ? body.answer : undefined,
           relatedTaskId: typeof body.relatedTaskId === 'string' ? body.relatedTaskId : undefined,
@@ -1419,6 +1420,7 @@ export async function startServer(
               description: typeof body.description === 'string' ? body.description : undefined,
               priority: normalizePriority(body.priority),
               stage,
+              needsReview: typeof body.needsReview === 'boolean' ? body.needsReview : undefined,
               category: typeof body.categoryId === 'string' ? body.categoryId : undefined,
               done: typeof body.done === 'boolean' ? body.done : undefined,
               type:

@@ -191,14 +191,14 @@ const BACKLOG_JSONC_HEADER = [
   '// Attachments: `.cork/attachments/` (externalized context snapshots — read only when triaging/executing a card).',
   '// Prefer CLI for updates (keeps IDs, timestamps & atomic writes consistent):',
   '//   cork list [--stage inbox|triaged|ready|in_progress|review] [--actionable] --json',
-  '//   cork add "<title>" -c "<category>" -p <hold|low|normal|high> [--stage <stage>] -d "<details>" [--attach <file>] --by agent',
-  '//   cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state ...] [--blast-ui ...] [--blast-lifecycle ...] [--verify ...] --by agent',
+  '//   cork add "<title>" -c "<category>" -p <hold|low|normal|high> [--stage <stage>] [--needs-review] -d "<details>" [--attach <file>] --by agent',
+  '//   cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state ...] [--blast-ui ...] [--blast-lifecycle ...] [--verify ...] [--needs-review|--no-needs-review] --by agent',
   '//   cork move <id> <inbox|triaged|ready|in_progress|review>',
   '//   cork review <id> [--notes "..."] [--verify "..."] --by agent',
   '//   cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p <hold|low|normal|high>] --by agent',
   '//   cork answer <id> "<answer>"',
-  '//   cork update <id> [--title ...] [--cat ...] [--prio ...] [--stage ...] [--desc ...] [--attach <file>]',
-  '//   cork done <id> --by agent  (moves tasks to review; archives answered questions; pass --force to archive tasks)',
+  '//   cork update <id> [--title ...] [--cat ...] [--prio ...] [--stage ...] [--needs-review|--no-needs-review] [--desc ...] [--attach <file>]',
+  '//   cork done <id> [--notes "..."] --by agent  (archives tasks & answered questions; routes tasks with needsReview:true to review unless --force)',
   '',
 ].join('\n');
 
@@ -463,6 +463,7 @@ export class BoardStorage {
             ...(related && related !== id ? { relatedTaskId: related } : {}),
             priority: normalizePriority(t.priority) ?? 'normal',
             ...(stage ? { stage } : {}),
+            ...(type === 'task' && t.needsReview === true ? { needsReview: true } : {}),
             ...this.normalizeMetadataFields(t),
             done: Boolean(t.done),
             createdBy: (t.createdBy === 'agent' ? 'agent' : 'human') as Actor,
@@ -630,6 +631,7 @@ export class BoardStorage {
     category?: string;
     priority?: Priority;
     stage?: TaskStage;
+    needsReview?: boolean;
     description?: string;
     createdBy?: Actor;
     done?: boolean;
@@ -672,6 +674,7 @@ export class BoardStorage {
       ...(type === 'question' && related && related !== id ? { relatedTaskId: related } : {}),
       priority: params.priority || 'normal',
       ...(stage ? { stage } : {}),
+      ...(type === 'task' && params.needsReview === true ? { needsReview: true } : {}),
       ...this.normalizeMetadataFields(params),
       done: Boolean(params.done),
       createdBy: params.createdBy || 'human',
@@ -717,6 +720,7 @@ export class BoardStorage {
       description: string;
       priority: Priority;
       stage: TaskStage;
+      needsReview: boolean;
       category: string;
       done: boolean;
       type: CardType;
@@ -748,6 +752,7 @@ export class BoardStorage {
       if (task.type === 'question') {
         task.answer = task.answer ?? '';
         delete task.stage;
+        delete task.needsReview;
       } else {
         delete task.answer;
         delete task.relatedTaskId;
@@ -759,6 +764,10 @@ export class BoardStorage {
       if (nextStage) {
         task.stage = nextStage;
       }
+    }
+    if (patch.needsReview !== undefined && task.type === 'task') {
+      if (patch.needsReview === true) task.needsReview = true;
+      else delete task.needsReview;
     }
     if (patch.answer !== undefined && task.type === 'question') {
       task.answer = patch.answer.trim();
@@ -854,6 +863,7 @@ export class BoardStorage {
       acceptance?: string[];
       blastRadius?: TaskBlastRadius;
       verifyHint?: string;
+      needsReview?: boolean;
     }
   ): { task: Task; blockedBy: string[] } | null {
     const board = this.readBoard();
@@ -888,6 +898,10 @@ export class BoardStorage {
       const hint = normalizeOptionalText(data.verifyHint);
       if (hint) task.verifyHint = hint;
       else delete task.verifyHint;
+    }
+    if (data.needsReview !== undefined) {
+      if (data.needsReview === true) task.needsReview = true;
+      else delete task.needsReview;
     }
 
     const blockedBy = this.getBlockingQuestionsMap(board).get(id) ?? [];
@@ -1159,6 +1173,7 @@ export class BoardStorage {
       description: t.description,
       priority: t.priority,
       ...(t.type !== 'question' && t.stage ? { stage: t.stage } : {}),
+      ...(t.type !== 'question' && t.needsReview ? { needsReview: true } : {}),
       ...this.normalizeMetadataFields(t),
       createdBy: t.createdBy,
       completedBy,
@@ -1217,6 +1232,7 @@ export class BoardStorage {
         : {}),
       priority: normalizePriority(archived.priority) ?? 'normal',
       ...(stage ? { stage } : {}),
+      ...(type === 'task' && archived.needsReview ? { needsReview: true } : {}),
       ...this.normalizeMetadataFields(archived),
       done: false,
       createdBy: archived.createdBy,

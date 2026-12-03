@@ -66,6 +66,8 @@ const BOOLEAN_FLAGS = new Set([
   'github',
   'no-qr',
   'restart',
+  'needs-review',
+  'no-needs-review',
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -247,6 +249,12 @@ function requireValidStageFlag(raw: string | undefined): TaskStage | undefined {
     process.exit(1);
   }
   return parsed;
+}
+
+function parseNeedsReviewFlag(flags: Record<string, string | boolean>): boolean | undefined {
+  if (flags['needs-review']) return true;
+  if (flags['no-needs-review']) return false;
+  return undefined;
 }
 
 function tryRegisterCurrentProject(): void {
@@ -566,13 +574,14 @@ async function main() {
           const status = t.done ? '[x]' : '[ ]';
           const stage = normalizeStage(t.stage) ?? 'inbox';
           const holdSuffix = t.priority === 'hold' ? ' [ON HOLD]' : '';
+          const reviewSuffix = t.needsReview && stage !== 'review' ? ' [NEEDS REVIEW]' : '';
           const blockingIds = blockedByMap.get(t.id);
           const blockedSuffix =
             blockingIds && blockingIds.length > 0 ? ` [BLOCKED by ${blockingIds.join(', ')}]` : '';
           const attachCount = t.attachments?.length ?? 0;
           const attachSuffix = attachCount > 0 ? ` [${attachCount} attach]` : '';
           console.log(
-            `${status} ${t.id} | ${prio} | ${stage.padEnd(11)} | ${cat} | ${t.title}${holdSuffix}${blockedSuffix}${attachSuffix}`
+            `${status} ${t.id} | ${prio} | ${stage.padEnd(11)} | ${cat} | ${t.title}${holdSuffix}${reviewSuffix}${blockedSuffix}${attachSuffix}`
           );
         }
       }
@@ -601,6 +610,7 @@ async function main() {
       const blastRadius = parseBlastRadiusFlags(flags);
       const verifyHint = getFlag(flags, 'verify');
       const reviewNotes = getFlag(flags, 'notes', 'review-notes');
+      const needsReview = parseNeedsReviewFlag(flags);
       const attachPaths = validateAttachmentPaths(cwd, getMultiFlag(multiFlags, 'attach'));
 
       let task = storage.addTask({
@@ -608,6 +618,7 @@ async function main() {
         category,
         priority,
         stage,
+        needsReview,
         description,
         createdBy: by,
         type,
@@ -699,6 +710,7 @@ async function main() {
       const blastRadius = parseBlastRadiusFlags(flags);
       const verifyHint = getFlag(flags, 'verify');
       const reviewNotes = getFlag(flags, 'notes', 'review-notes');
+      const needsReview = parseNeedsReviewFlag(flags);
       const attachPaths = validateAttachmentPaths(cwd, getMultiFlag(multiFlags, 'attach'));
 
       let updated = storage.updateTask(id, {
@@ -707,6 +719,7 @@ async function main() {
         category: getFlag(flags, 'cat', 'c'),
         priority,
         stage,
+        needsReview,
         type: typeRaw === 'task' || typeRaw === 'question' ? (typeRaw as CardType) : undefined,
         answer: getFlag(flags, 'answer', 'a'),
         relatedTaskId,
@@ -744,6 +757,7 @@ async function main() {
       const blastRadius = parseBlastRadiusFlags(flags);
       const verifyHint = getFlag(flags, 'verify');
       const description = getFlag(flags, 'desc', 'd');
+      const needsReview = parseNeedsReviewFlag(flags);
 
       let result;
       try {
@@ -753,6 +767,7 @@ async function main() {
           acceptance,
           blastRadius,
           verifyHint,
+          needsReview,
         });
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
@@ -830,25 +845,29 @@ async function main() {
       }
       const by = (getFlag(flags, 'by') === 'agent' ? 'agent' : 'human') as Actor;
       const force = Boolean(flags['force']);
+      const reviewNotes = getFlag(flags, 'notes', 'review-notes');
+      const verifyHint = getFlag(flags, 'verify');
       const existing = storage.readBoard().tasks.find((t) => t.id === id);
       if (!existing) {
         console.error(`Task ${id} not found.`);
         process.exit(1);
       }
 
-      if (by === 'agent' && existing.type !== 'question' && !force) {
-        const reviewNotes = getFlag(flags, 'notes', 'review-notes');
-        const verifyHint = getFlag(flags, 'verify');
+      if (by === 'agent' && existing.type !== 'question' && Boolean(existing.needsReview) && !force) {
         const reviewed = storage.submitTaskForReview(id, { reviewNotes, verifyHint });
         tryRegisterCurrentProject();
         console.error(
-          `Moved task ${id} to "review" instead of archiving — human sign-off archives tasks (use --force to override, or "cork review ${id} --notes ..." directly).`
+          `Moved task ${id} to "review" instead of archiving because it is marked "needsReview" — human sign-off archives it (use --force to override, or "cork review ${id} --notes ..." directly).`
         );
         console.log(JSON.stringify(reviewed));
         return;
       }
 
-      const updated = storage.updateTask(id, { done: true });
+      const updated = storage.updateTask(id, {
+        done: true,
+        ...(reviewNotes !== undefined ? { reviewNotes } : {}),
+        ...(verifyHint !== undefined ? { verifyHint } : {}),
+      });
       if (!updated) {
         console.error(`Task ${id} not found.`);
         process.exit(1);
@@ -915,6 +934,7 @@ async function main() {
             (t) =>
               t.title.toLowerCase().includes(search) ||
               t.description.toLowerCase().includes(search) ||
+              (t.reviewNotes || '').toLowerCase().includes(search) ||
               (t.answer || '').toLowerCase().includes(search) ||
               (t.relatedTaskId || '').toLowerCase().includes(search) ||
               t.id.toLowerCase().includes(search)
@@ -1189,21 +1209,21 @@ async function main() {
                                      Start board UI (reuses matching shared server unless --port, --standalone, or --restart)
   cork list [--json] [--open] [-c <category>] [-p <hold|low|normal|high>] [--stage <inbox|triaged|ready|in_progress|review>] [--actionable] [--type task|question] [--unanswered] [--answered]
                                      List active tasks and questions
-  cork add "<title>" [-c <category>] [-p hold|low|normal|high] [--stage <stage>] [-d "<details>"] [--files "a.ts,b.ts"] [--acceptance "..."] [--verify "..."] [--attach <file>] [--type task|question] [--for <id>] [--by agent]
+  cork add "<title>" [-c <category>] [-p hold|low|normal|high] [--stage <stage>] [--needs-review] [-d "<details>"] [--files "a.ts,b.ts"] [--acceptance "..."] [--verify "..."] [--attach <file>] [--type task|question] [--for <id>] [--by agent]
                                      Add a new task
-  cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state "..."] [--blast-ui "..."] [--blast-lifecycle "..."] [--verify "..."] [--by agent]
+  cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state "..."] [--blast-ui "..."] [--blast-lifecycle "..."] [--verify "..."] [--needs-review|--no-needs-review] [--by agent]
                                      Populate triage metadata and move task to triaged (unless blocked)
   cork move <id> <inbox|triaged|ready|in_progress|review>
                                      Move a task to a workflow stage
   cork review <id> [--notes "..."] [--verify "..."] [--by agent]
-                                     Submit implementation for human verification (moves to review without archiving)
+                                     Optional: move task to review without archiving when manual verification is needed
   cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p hold|low|normal|high] [-c <category>] [--by agent]
                                      Create a question card for human clarification
   cork answer <id> "<answer>"        Record a human answer on a question card
-  cork update <id> [--title ...] [--prio ...] [--stage ...] [--cat ...] [--desc ...] [--files ...] [--acceptance ...] [--verify ...] [--notes ...] [--attach <file>] [--type ...] [--for ...] [--answer ...]
+  cork update <id> [--title ...] [--prio ...] [--stage ...] [--needs-review|--no-needs-review] [--cat ...] [--desc ...] [--files ...] [--acceptance ...] [--verify ...] [--notes ...] [--attach <file>] [--type ...] [--for ...] [--answer ...]
                                      Update an existing task or question
-  cork done <id> [--keep] [--force] [--by agent]
-                                     Archive task/resolved question (with --by agent on tasks, moves to review unless --force)
+  cork done <id> [--notes "..."] [--verify "..."] [--keep] [--force] [--by agent]
+                                     Archive task/resolved question (with --by agent, routes tasks marked needsReview to review unless --force)
   cork archive                       Move all done tasks to ${storage.dirName}/${storage.archiveFilename}
   cork reopen <id>                   Restore task back to active backlog
   cork rm <id>                       Delete task from backlog or archive

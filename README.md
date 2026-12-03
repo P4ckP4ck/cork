@@ -52,7 +52,7 @@ Bird's-eye grid view with priority accents, description/agent indicators, and a 
 - **Local-first `.cork/` storage:** Active tasks live in `.cork/backlog.jsonc` (with self-documenting CLI hints); completed tasks archive to `.cork/archive.json` so neither humans nor agents burn context on history.
 - **Instant complete-to-archive:** Checking off a task in the UI (or running `cork done <id>`) moves it out of `.cork/backlog.jsonc` immediately with one-click **Undo**, keeping the active backlog lean and token costs low for coding agents even across large task histories.
 - **Three switchable views (`Board` · `Pipeline` · `List` · `Tiles`):** Press `V` or use the toolbar toggle. Fluid columns automatically fill available space and switch to a responsive card grid when wide; `Pipeline` groups tasks across workflow stages (`Inbox` → `Triaged` → `Ready` → `In Progress` → `Review`) with drag-and-drop and one-click **Approve → Ready** and **Sign Off & Archive** actions.
-- **Structured Triage, Sign-Off Gate & Attachments (`.cork/attachments/`):** Separate raw capture (`inbox`), read-only agent triage (`cork triage`, pinning `files`, `acceptance`, `blastRadius`, and `verifyHint`), human approval (`ready`), and human playtest sign-off (`cork review`, plus `--by agent` guard on `cork done`). Attach logs or runtime JSON snapshots via `--attach` or `POST /api/tasks/:id/attachments` without bloating `.cork/backlog.jsonc`.
+- **Structured Triage, Opt-In Review Gate & Attachments (`.cork/attachments/`):** Separate raw capture (`inbox`), read-only agent triage (`cork triage`, pinning `files`, `acceptance`, `blastRadius`, and `verifyHint`), human approval (`ready`), and an **optional per-task review gate** (`needsReview` checkbox / `--needs-review`). Regular tasks archive directly when agents run `cork done --by agent`, while tasks marked `needsReview` (or submitted explicitly with `cork review`) pause in `review` for human sign-off. Attach logs or runtime JSON snapshots via `--attach` or `POST /api/tasks/:id/attachments` without bloating `.cork/backlog.jsonc`.
 - **Single shared server & project switcher:** Running `cork` in additional repositories automatically registers them in `~/.cork/projects.json`, reuses the active local server, and opens the board in the collapsible **Projects** sidebar (`[`). Pass `--standalone` or `--port <n>` when you want an isolated instance.
 - **One-click Agent Setup:** Inject or update tailored `cork` workflow instructions into `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, or a custom markdown file directly from the UI (**Agent setup** button) or via `cork init-agent`.
 - **Agent Questions & Clarifications:** Coding agents can post question cards in the **Questions** column (`cork ask ... --for <taskId> --by agent`) when a task needs human clarification, hold off on blocked tasks while continuing unblocked work, and resume once you reply in the UI or via `cork answer`.
@@ -113,21 +113,21 @@ cork [serve] [--port <n>] [--no-open] [--standalone] [--restart]
                                    Start board UI (reuses matching shared server unless --port, --standalone, or --restart)
 cork list [--json] [--open] [-c <category>] [-p <hold|low|normal|high>] [--stage <inbox|triaged|ready|in_progress|review>] [--actionable] [--type task|question] [--unanswered] [--answered]
                                    List active tasks and questions
-cork add "<title>" [-c <category>] [-p hold|low|normal|high] [--stage <stage>] [-d "<details>"] [--files "a.ts,b.ts"] [--acceptance "..."] [--verify "..."] [--attach <file>] [--type task|question] [--for <id>] [--by agent]
+cork add "<title>" [-c <category>] [-p hold|low|normal|high] [--stage <stage>] [--needs-review] [-d "<details>"] [--files "a.ts,b.ts"] [--acceptance "..."] [--verify "..."] [--attach <file>] [--type task|question] [--for <id>] [--by agent]
                                    Add a new task
-cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state "..."] [--blast-ui "..."] [--blast-lifecycle "..."] [--verify "..."] [--by agent]
+cork triage <id> [--desc "..."] [--files "a.ts,b.rs"] [--acceptance "..."] [--blast-state "..."] [--blast-ui "..."] [--blast-lifecycle "..."] [--verify "..."] [--needs-review|--no-needs-review] [--by agent]
                                    Populate triage metadata and move task to triaged (unless blocked)
 cork move <id> <inbox|triaged|ready|in_progress|review>
                                    Move a task to a workflow stage
 cork review <id> [--notes "..."] [--verify "..."] [--by agent]
-                                   Submit implementation for human verification (moves to review without archiving)
+                                   Optional: move task to review without archiving when manual verification is needed
 cork ask "<question>" [-d "<context>"] [--for <taskId>] [-p hold|low|normal|high] [-c <category>] [--by agent]
                                    Create a question card for human clarification
 cork answer <id> "<answer>"        Record a human answer on a question card
-cork update <id> [--title ...] [--prio ...] [--stage ...] [--cat ...] [--desc ...] [--files ...] [--acceptance ...] [--verify ...] [--notes ...] [--attach <file>] [--type ...] [--for ...] [--answer ...]
+cork update <id> [--title ...] [--prio ...] [--stage ...] [--needs-review|--no-needs-review] [--cat ...] [--desc ...] [--files ...] [--acceptance ...] [--verify ...] [--notes ...] [--attach <file>] [--type ...] [--for ...] [--answer ...]
                                    Update an existing task or question
-cork done <id> [--keep] [--force] [--by agent]
-                                   Archive task/resolved question (with --by agent on tasks, moves to review unless --force)
+cork done <id> [--notes "..."] [--verify "..."] [--keep] [--force] [--by agent]
+                                   Archive task/resolved question (with --by agent, routes tasks marked needsReview to review unless --force)
 cork archive                       Move all done tasks to .cork/archive.json
 cork reopen <id>                   Restore task back to active backlog
 cork rm <id>                       Delete task from backlog or archive

@@ -2009,6 +2009,7 @@ describe('cork mobile PWA & sync test suite', () => {
           title: 'Mobile triaged item',
           categoryId: 'cat-bugs',
           stage: 'triaged',
+          needsReview: true,
           files: ['src/app.ts'],
           acceptance: ['npm test'],
           blastRadius: { ui: 'card badge' },
@@ -2023,6 +2024,7 @@ describe('cork mobile PWA & sync test suite', () => {
         payload: {
           taskId: task.id,
           stage: 'ready',
+          needsReview: true,
           files: ['src/sync.ts'],
           reviewNotes: 'Approved from mobile',
         },
@@ -2034,13 +2036,32 @@ describe('cork mobile PWA & sync test suite', () => {
       JSON.stringify(mergedOps.board.tasks.find((t) => t.id === 'tmp-wf-1'))
     );
     assert.equal(addedMerged.stage, 'triaged');
+    assert.equal(addedMerged.needsReview, true);
     assert.deepEqual(addedMerged.files, ['src/app.ts']);
     assert.equal(addedMerged.verifyHint, 'Open board');
     const updatedMerged = JSON.parse(
       JSON.stringify(mergedOps.board.tasks.find((t) => t.id === task.id))
     );
     assert.equal(updatedMerged.stage, 'ready');
+    assert.equal(updatedMerged.needsReview, true);
     assert.equal(updatedMerged.reviewNotes, 'Approved from mobile');
+
+    // Clearing needsReview via UPDATE_TASK removes the flag cleanly in both mobile merge and local storage
+    const clearOps = [
+      {
+        opId: 'op-wf-clear-nr',
+        projectId: 'wf-proj',
+        type: 'UPDATE_TASK',
+        createdAt: '2026-11-29T00:03:00.000Z',
+        payload: {
+          taskId: task.id,
+          needsReview: false,
+        },
+      },
+    ];
+    const clearedMerged = mobile.mergeSnapshotWithOps(legacySnapshot, [], [...ops, ...clearOps]);
+    const clearedMergedTask = clearedMerged.board.tasks.find((t) => t.id === task.id);
+    assert.equal('needsReview' in clearedMergedTask, false);
 
     // Apply ops locally to BoardStorage
     const projState = { projectId: 'wf-proj', lastSyncedAt: '', appliedOpIds: [], tempIdMap: {} };
@@ -2051,23 +2072,34 @@ describe('cork mobile PWA & sync test suite', () => {
     const boardAfter = storage.readBoard();
     const localUpdated = boardAfter.tasks.find((t) => t.id === task.id);
     assert.equal(localUpdated.stage, 'ready');
+    assert.equal(localUpdated.needsReview, true);
     assert.deepEqual(localUpdated.files, ['src/sync.ts']);
     assert.equal(localUpdated.reviewNotes, 'Approved from mobile');
     const localAdded = boardAfter.tasks.find((t) => t.id === projState.tempIdMap['tmp-wf-1']);
     assert.equal(localAdded.stage, 'triaged');
+    assert.equal(localAdded.needsReview, true);
     assert.deepEqual(localAdded.blastRadius, { ui: 'card badge' });
 
-    // Built desktop and mobile bundles include stage filter, Pipeline view, and workflow quick actions
+    const clearOutcome = applyOperationsLocally(storage, clearOps, projState);
+    assert.equal(clearOutcome.appliedCount, 1);
+    const clearedLocal = storage.readBoard().tasks.find((t) => t.id === task.id);
+    assert.equal('needsReview' in clearedLocal, false);
+
+    // Built desktop and mobile bundles include stage filter, Pipeline view, workflow quick actions, and needsReview toggles
     const uiHtml = fs.readFileSync(path.join(repoRoot, 'dist', 'ui.html'), 'utf-8');
     assert.ok(uiHtml.includes('stage-filter-group'));
     assert.ok(uiHtml.includes('data-view="pipeline"'));
     assert.ok(uiHtml.includes('Approve → Ready'));
     assert.ok(uiHtml.includes('Sign Off &amp; Archive'));
+    assert.ok(uiHtml.includes('edit-needs-review'));
+    assert.ok(uiHtml.includes('dp-needs-review'));
 
     const mobileHtml = fs.readFileSync(path.join(repoRoot, 'dist', 'mobile.html'), 'utf-8');
     assert.ok(mobileHtml.includes('stage-filter-bar'));
     assert.ok(mobileHtml.includes('Approve → Ready'));
     assert.ok(mobileHtml.includes('Sign Off &amp; Archive'));
+    assert.ok(mobileHtml.includes('qa-needs-review'));
+    assert.ok(mobileHtml.includes('ed-needs-review'));
   });
 });
 
