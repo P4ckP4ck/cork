@@ -569,6 +569,9 @@ async function switchProject(projectPath) {
   if (activeTab === 'archive') {
     tasks.push(loadArchive().catch(() => {}));
   }
+  if (typeof onAnnotatorProjectSwitch === 'function') {
+    onAnnotatorProjectSwitch();
+  }
   await Promise.all(tasks);
 }
 
@@ -601,6 +604,13 @@ function connectEventSource() {
     loadAgentStatus();
     if (activeTab === 'archive') {
       loadArchive();
+    }
+  });
+
+  es.addEventListener('annotations', (e) => {
+    if (eventSource !== es) return;
+    if (typeof handleAnnotatorSseEvent === 'function') {
+      handleAnnotatorSseEvent(e);
     }
   });
 

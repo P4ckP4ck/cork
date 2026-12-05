@@ -145,6 +145,7 @@ async function build() {
     'src/ui/styles/base.css',
     'src/ui/styles/views.css',
     'src/ui/styles/modals.css',
+    'src/ui/styles/annotator.css',
   ]);
 
   const concatenatedJs = readParts([
@@ -152,6 +153,7 @@ async function build() {
     'src/ui/scripts/render.js',
     'src/ui/scripts/interactions.js',
     'src/ui/scripts/sync-wizard.js',
+    'src/ui/scripts/annotator.js',
     'src/ui/scripts/main.js',
   ]);
 

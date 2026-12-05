@@ -1,5 +1,12 @@
 /* Global Keyboard Shortcuts, Listeners & Boot Sequence */
 document.addEventListener('keydown', (e) => {
+  if (typeof isAnnotatorRecordingHotkey === 'function' && isAnnotatorRecordingHotkey()) {
+    if (typeof handleAnnotatorKeydown === 'function') {
+      handleAnnotatorKeydown(e);
+    }
+    return;
+  }
+
   const taskModalOpen = document.getElementById('task-modal').classList.contains('open');
   const shortcutsOpen = document.getElementById('shortcuts-modal').classList.contains('open');
   const agentModalOpen = document.getElementById('agent-modal').classList.contains('open');
@@ -20,6 +27,9 @@ document.addEventListener('keydown', (e) => {
     }
     if (taskModalOpen) {
       closeModal();
+      return;
+    }
+    if (activeTab === 'annotator' && typeof handleAnnotatorKeydown === 'function' && handleAnnotatorKeydown(e)) {
       return;
     }
     if (activeComposer) {
@@ -53,6 +63,10 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (agentModalOpen || syncModalOpen) return;
+
+  if (activeTab === 'annotator' && typeof handleAnnotatorKeydown === 'function' && handleAnnotatorKeydown(e)) {
+    return;
+  }
 
   const detailPane = document.getElementById('detail-pane');
   if (
@@ -98,6 +112,9 @@ document.addEventListener('keydown', (e) => {
   } else if (e.key === '2') {
     e.preventDefault();
     switchTab('archive');
+  } else if (e.key === '3') {
+    e.preventDefault();
+    switchTab('annotator');
   } else if (e.key === '[') {
     e.preventDefault();
     toggleSidebar();
@@ -107,6 +124,7 @@ document.addEventListener('keydown', (e) => {
       cycleView();
     }
   } else if (e.key === '/') {
+    if (activeTab === 'annotator') return;
     e.preventDefault();
     if (activeTab === 'board') {
       document.getElementById('filter-search').focus();
@@ -214,5 +232,6 @@ if (projectListEl) {
     projectsPromise,
     loadAgentStatus(),
     typeof loadSyncStatus === 'function' ? loadSyncStatus() : Promise.resolve(),
+    typeof loadAnnotatorBadge === 'function' ? loadAnnotatorBadge() : Promise.resolve(),
   ]);
 })();

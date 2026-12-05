@@ -34,6 +34,9 @@
           Board <span class="tab-count" id="board-open-count">0</span>
         </button>
         <button type="button" class="tab-btn" id="tab-archive" onclick="switchTab('archive')">Archive</button>
+        <button type="button" class="tab-btn" id="tab-annotator" onclick="switchTab('annotator')">
+          Annotator <span class="tab-count" id="annotator-image-count">0</span>
+        </button>
       </div>
     </div>
 
@@ -306,6 +309,94 @@
           </table>
         </div>
       </section>
+
+      <section id="annotator-view">
+        <div class="annotator-toolbar">
+          <div class="annotator-toolbar-group">
+            <select id="ann-session-select" class="annotator-session-select" aria-label="Annotation session" onchange="onAnnotationSessionChange(this.value)"></select>
+            <input type="text" id="ann-rename-input" class="annotator-rename-input" style="display:none;" placeholder="Session name" onkeydown="onAnnotationRenameKeydown(event)" onblur="commitRenameAnnotationSession()" />
+            <button type="button" class="btn" onclick="createAnnotationSession()">+ New</button>
+            <button type="button" class="btn" id="ann-rename-btn" onclick="startRenameAnnotationSession()">Rename</button>
+            <button type="button" class="btn" id="ann-delete-session-btn" onclick="handleDeleteAnnotationSession()">Delete</button>
+            <button type="button" class="ann-json-chip" id="ann-json-chip" style="display:none;" onclick="copyAnnotationJsonPath()"></button>
+          </div>
+
+          <div class="annotator-toolbar-group">
+            <button type="button" class="btn ann-hotkey-btn" id="ann-hotkey-btn" title="Click to customize global screenshot key" onclick="startRecordingCaptureHotkey()">
+              <span class="ann-hotkey-label">Key:</span> <kbd>F9</kbd>
+            </button>
+            <div class="pill-group" role="group" aria-label="Capture target">
+              <button type="button" class="pill-btn active" data-cap-target="screen" onclick="setCaptureTargetMode('screen')">Screen</button>
+              <button type="button" class="pill-btn" data-cap-target="window" onclick="setCaptureTargetMode('window')">Window</button>
+            </div>
+            <button type="button" class="btn ann-arm-btn" id="ann-arm-btn" onclick="toggleGlobalCapture()">
+              <span class="ann-arm-dot"></span>
+              <span id="ann-arm-label">Arm Hotkey</span>
+            </button>
+            <button type="button" class="btn" id="ann-snap-btn" title="Capture a screenshot now" onclick="snapScreenshot()">Snap</button>
+            <button type="button" class="btn ann-share-btn" id="ann-share-btn" title="Capture frames via browser Screen Share" onclick="toggleDisplayShare()">Share Screen</button>
+            <button type="button" class="btn" onclick="triggerAnnotatorFileImport()">+ Import</button>
+            <input type="file" id="ann-file-input" accept="image/*" multiple style="display:none;" onchange="handleAnnotatorFileInput(this)" />
+            <div class="annotator-divider"></div>
+            <button type="button" class="btn btn-primary" id="ann-create-task-btn" title="Create a cork backlog card with this screenshot &amp; JSON" onclick="createTaskFromAnnotationImage()">Create Task</button>
+          </div>
+        </div>
+
+        <div class="annotator-body">
+          <div class="annotator-stage-col">
+            <div class="annotator-nav-bar">
+              <div class="annotator-nav-left">
+                <button type="button" class="btn" id="ann-prev-btn" title="Previous image (←)" onclick="stepAnnotationImage(-1)">← Prev</button>
+                <span class="ann-counter" id="ann-img-counter">0 / 0</span>
+                <button type="button" class="btn" id="ann-next-btn" title="Next image (→)" onclick="stepAnnotationImage(1)">Next →</button>
+                <span class="ann-img-meta" id="ann-img-meta">No screenshot selected</span>
+              </div>
+              <div class="annotator-nav-right">
+                <span class="ann-gesture-hint">Click = point + textblock · Hold &amp; drag = bounding box</span>
+                <button type="button" class="btn btn-danger" id="ann-delete-img-btn" onclick="deleteCurrentAnnotationImage()">Delete Image</button>
+              </div>
+            </div>
+
+            <div class="annotator-viewport" id="ann-viewport">
+              <div class="annotator-empty" id="ann-empty-state">
+                <h3>Image Annotation Mode</h3>
+                <p>Arm your customizable global screenshot hotkey (or click Snap / paste with Ctrl+V / drop images) to start capturing, then click to save coordinates + open a textblock, or press &amp; hold to draw a bounding box.</p>
+                <div class="annotator-empty-actions">
+                  <button type="button" class="btn btn-primary" onclick="snapScreenshot()">Snap Screenshot</button>
+                  <button type="button" class="btn" onclick="triggerAnnotatorFileImport()">Import Images</button>
+                </div>
+              </div>
+
+              <div class="annotator-stage-inner" id="ann-stage-inner" style="display:none;">
+                <img id="ann-stage-img" alt="Annotated screenshot" draggable="false" />
+                <svg id="ann-stage-svg" aria-label="Annotation overlay"></svg>
+              </div>
+
+              <div class="ann-popover" id="ann-popover" role="dialog" aria-label="Annotation note">
+                <div class="ann-popover-head">
+                  <span class="ann-popover-coords" id="ann-popover-coords">point (0, 0)</span>
+                  <span class="ann-popover-status" id="ann-popover-status">Saved</span>
+                </div>
+                <textarea id="ann-popover-text" placeholder="Describe what happens at this spot..." oninput="onAnnotationTextInput()" onkeydown="onAnnotationTextKeydown(event)"></textarea>
+                <div class="ann-popover-actions">
+                  <button type="button" class="btn btn-danger" onclick="deleteAnnotationById()">Delete</button>
+                  <button type="button" class="btn btn-primary" onclick="closeAnnotationPopover()">Done <kbd style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.28);color:#fff;">Ctrl+↵</kbd></button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="annotator-sidebar" aria-label="Annotations list">
+            <div class="annotator-sidebar-head">
+              <h3>Annotations</h3>
+              <span class="tab-count" id="ann-sidebar-count">0</span>
+            </div>
+            <div class="annotator-ann-list" id="ann-sidebar-list"></div>
+          </aside>
+        </div>
+
+        <div class="annotator-filmstrip" id="ann-filmstrip"></div>
+      </section>
     </div>
   </div>
 
@@ -489,8 +580,12 @@
           <span class="shortcut-keys"><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></span>
         </div>
         <div class="shortcut-row">
-          <span>Switch Board / Archive tab</span>
-          <span class="shortcut-keys"><kbd>1</kbd> / <kbd>2</kbd></span>
+          <span>Switch Board / Archive / Annotator tab</span>
+          <span class="shortcut-keys"><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></span>
+        </div>
+        <div class="shortcut-row">
+          <span>Prev / Next image (in Annotator)</span>
+          <span class="shortcut-keys"><kbd>←</kbd> / <kbd>→</kbd></span>
         </div>
         <div class="shortcut-row">
           <span>Cycle view (Board / List / Tiles)</span>

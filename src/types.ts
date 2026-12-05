@@ -250,3 +250,71 @@ export interface SyncAllResult {
   skippedMissing: string[];
   errors: Array<{ projectPath: string; error: string }>;
 }
+
+export type AnnotationKind = 'point' | 'box';
+export type CaptureTargetMode = 'screen' | 'window';
+
+export interface ImageAnnotation {
+  id: string;
+  kind: AnnotationKind;
+  x: number;
+  y: number;
+  w?: number;
+  h?: number;
+  nx: number;
+  ny: number;
+  nw?: number;
+  nh?: number;
+  text: string;
+  taskId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnnotatedImage {
+  id: string;
+  filename: string;
+  path: string;
+  width: number;
+  height: number;
+  mime: string;
+  source?: string;
+  capturedAt: string;
+  annotations: ImageAnnotation[];
+}
+
+export interface AnnotationSession {
+  version: 1;
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  images: AnnotatedImage[];
+}
+
+export interface AnnotationSessionSummary {
+  id: string;
+  name: string;
+  path: string;
+  createdAt: string;
+  updatedAt: string;
+  imageCount: number;
+  annotationCount: number;
+}
+
+export interface CaptureConfig {
+  hotkey: string;
+  target: CaptureTargetMode;
+}
+
+export interface CaptureStatus {
+  platform: NodeJS.Platform;
+  globalHotkeySupported: boolean;
+  nativeCaptureSupported: boolean;
+  armed: boolean;
+  projectPath: string | null;
+  sessionId: string | null;
+  config: CaptureConfig;
+  lastCaptureAt?: string;
+  lastError?: string;
+}
