@@ -19,8 +19,15 @@ Without signing secrets, GitHub Actions signs the release APK using Android's de
 If you want upgrades between APK releases to preserve app data without uninstalling first, generate one persistent keystore once and add four GitHub Repository Secrets (**Settings → Secrets and variables → Actions**):
 
 ```bash
-keytool -genkeypair -v -keystore cork-release.jks -alias cork -keyalg RSA -keysize 2048 -validity 10000
+# Linux / macOS
+keytool -genkeypair -v -storetype PKCS12 -keystore cork-release.jks -alias cork -keyalg RSA -keysize 2048 -validity 10000
 base64 -w 0 cork-release.jks   # paste into ANDROID_KEYSTORE_BASE64
+```
+
+```powershell
+# Windows PowerShell
+keytool -genkeypair -v -storetype PKCS12 -keystore cork-release.jks -alias cork -keyalg RSA -keysize 2048 -validity 10000
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("cork-release.jks")) | Set-Clipboard
 ```
 
 - `ANDROID_KEYSTORE_BASE64` — Base64-encoded `.jks` keystore file

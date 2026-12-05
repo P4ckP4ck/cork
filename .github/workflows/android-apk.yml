@@ -66,22 +66,35 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/cork-release.jks"
+          missing=""
+          any_set=0
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -n "${!var}" ]; then
+              any_set=1
+            else
+              missing="$missing $var"
+            fi
+          done
+          if [ "$any_set" -eq 1 ]; then
+            if [ -n "$missing" ]; then
+              echo "Error: partial Android signing configuration. Missing secret(s):$missing" >&2
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/cork-release.jks"
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/cork-release.jks" >> "$GITHUB_ENV"
             echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
             echo "Using release signing keystore."
           else
-            echo "No ANDROID_KEYSTORE_BASE64 secret set; falling back to debug signing."
+            echo "No ANDROID_KEYSTORE_* secrets set; falling back to debug signing."
           fi
 
       - name: Build release APK
         run: |
           VERSION_NAME=$(node -e "console.log(require('./package.json').version)")
           export CORK_VERSION_NAME="$VERSION_NAME"
-          export CORK_VERSION_CODE="${{ github.run_number }}"
+          export CORK_VERSION_CODE="$(( $(date -u +%s) / 10 ))"
           sed -i 's/\r$//' mobile-app/android/gradlew
           chmod +x mobile-app/android/gradlew
           cd mobile-app/android

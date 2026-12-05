@@ -8,3 +8,5 @@ release/
 Thumbs.db
 deploy/cloudflare/generated-assets.ts
 mobile-app/node_modules/
+*.jks
+*.keystore
