@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import {
   getAgentInstructionStatus,
   injectAgentInstructions,
 } from './agent-instructions.js';
+import { AnnotationStorage, validateSessionId } from './annotations.js';
 import { CORK_BUILD_ID, CORK_VERSION } from './build-info.js';
+import {
+  captureNativeScreenshot,
+  normalizeCaptureTarget,
+  readCaptureConfig,
+} from './capture.js';
 import { renderQrSvg, renderQrTerminal } from './qr.js';
 import {
   normalizeProjectPath,
@@ -113,6 +120,8 @@ const VALUE_FLAGS = new Set([
   'key',
   'k',
   'pwa-url',
+  'session',
+  'target',
 ]);
 
 function isKnownCliFlagToken(token: string): boolean {
@@ -1203,6 +1212,63 @@ async function main() {
       break;
     }
 
+    case 'capture': {
+      storage.ensureInitialized();
+      const annStorage = new AnnotationStorage(cwd, storage.dirName);
+      const requestedSession = getFlag(flags, 'session', 's');
+      let sessionId: string;
+      if (requestedSession) {
+        sessionId = validateSessionId(requestedSession);
+        if (!annStorage.readSession(sessionId)) {
+          console.error(`Error: Annotation session "${sessionId}" not found.`);
+          process.exit(1);
+        }
+      } else {
+        const existing = annStorage.listSessions();
+        sessionId = existing.length > 0 ? existing[0].id : annStorage.createSession().id;
+      }
+
+      const rawTarget = getFlag(flags, 'target');
+      const target =
+        rawTarget === 'screen' || rawTarget === 'window'
+          ? normalizeCaptureTarget(rawTarget)
+          : readCaptureConfig().target;
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cork-cli-cap-'));
+      const tmpFile = path.join(tmpDir, 'snap.png');
+      try {
+        const dims = await captureNativeScreenshot(tmpFile, target);
+        const buf = fs.readFileSync(tmpFile);
+        const image = annStorage.addImageBuffer(sessionId, buf, {
+          mime: 'image/png',
+          width: dims.width,
+          height: dims.height,
+          source: `cli:${target}`,
+        });
+        const sessionJsonPath = annStorage.getSessionJsonRelPath(sessionId);
+        if (flags['json']) {
+          console.log(
+            JSON.stringify({
+              ok: true,
+              sessionId,
+              sessionJsonPath,
+              image,
+            })
+          );
+        } else {
+          console.log(`Captured ${image.path} (${image.width}x${image.height})`);
+          console.log(`Session JSON: ${sessionJsonPath}`);
+        }
+      } finally {
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      break;
+    }
+
     default:
       console.log(`Usage:
   cork [serve] [--port <n>] [--no-open] [--standalone] [--restart]
@@ -1229,6 +1295,8 @@ async function main() {
   cork rm <id>                       Delete task from backlog or archive
   cork archived [--search "..."] [--json]
                                      Search/list archived tasks (alias: history)
+  cork capture [--session <id>] [--target screen|window] [--json]
+                                     Capture a screenshot into an image annotation session
   cork init-agent [file] [--update]  Add or update cork instructions for coding agents
   cork relay [--port <n>] [--host <addr>] [--data <dir>] [--token <secret>] [--public-url <url>]
                                      Start self-hosted Mobile PWA & sync relay server

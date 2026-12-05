@@ -4,14 +4,23 @@
 function switchTab(tab) {
   activeTab = tab;
   const isBoard = tab === 'board';
-  document.getElementById('tab-board').classList.toggle('active', isBoard);
-  document.getElementById('tab-archive').classList.toggle('active', !isBoard);
+  const isArchive = tab === 'archive';
+  const isAnnotator = tab === 'annotator';
+  document.getElementById('tab-board')?.classList.toggle('active', isBoard);
+  document.getElementById('tab-archive')?.classList.toggle('active', isArchive);
+  document.getElementById('tab-annotator')?.classList.toggle('active', isAnnotator);
   document.getElementById('workspace-shell').style.display = isBoard ? 'flex' : 'none';
   document.getElementById('board-controls').style.display = isBoard ? 'flex' : 'none';
-  document.getElementById('archive-view').style.display = isBoard ? 'none' : 'block';
+  document.getElementById('archive-view').style.display = isArchive ? 'block' : 'none';
+  const annView = document.getElementById('annotator-view');
+  if (annView) annView.style.display = isAnnotator ? 'flex' : 'none';
   if (!isBoard) {
     hideTilePopover(true);
+  }
+  if (isArchive) {
     loadArchive();
+  } else if (isAnnotator && typeof loadAnnotatorState === 'function') {
+    loadAnnotatorState();
   }
 }
 

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { exec } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,19 @@ import {
   getAgentInstructionStatus,
   injectAgentInstructions,
 } from './agent-instructions.js';
+import {
+  AnnotationStorage,
+  MAX_ANNOTATION_IMAGE_BYTES,
+  validateSessionId,
+} from './annotations.js';
 import { CORK_BUILD_ID, CORK_VERSION } from './build-info.js';
+import {
+  GlobalCaptureManager,
+  captureNativeScreenshot,
+  normalizeCaptureTarget,
+  readCaptureConfig,
+  writeCaptureConfig,
+} from './capture.js';
 import { renderQrSvg } from './qr.js';
 import {
   clearServerInfo,
@@ -20,7 +33,7 @@ import {
   writeServerInfo,
 } from './registry.js';
 import { RunningRelayHandle, serveMobilePwaAsset, startRelayServer } from './relay.js';
-import { BoardStorage, MAX_ATTACHMENT_BYTES, normalizeBlastRadius, normalizeOptionalText, normalizePriority, normalizeStage, normalizeStringList, TASK_STAGES, validateAttachmentName } from './storage.js';
+import { BoardStorage, MAX_ATTACHMENT_BYTES, QUESTIONS_CATEGORY_ID, normalizeBlastRadius, normalizeOptionalText, normalizePriority, normalizeStage, normalizeStringList, TASK_STAGES, validateAttachmentName } from './storage.js';
 import {
   DEFAULT_GITHUB_PWA_URL,
   RelayRequestError,
@@ -39,7 +52,7 @@ import {
   syncProject,
   writeSyncConfig,
 } from './sync.js';
-import { CardType, SyncConfig, TaskStage } from './types.js';
+import { AnnotationKind, CardType, CaptureTargetMode, SyncConfig, TaskStage } from './types.js';
 
 declare const __CORK_UI_HTML__: string | undefined;
 
@@ -61,6 +74,7 @@ export interface RunningServerHandle {
 interface ProjectContext {
   projectPath: string;
   storage: BoardStorage;
+  annotations: AnnotationStorage;
   sseClients: Set<http.ServerResponse>;
   watcher: fs.FSWatcher | null;
   watchTimer: NodeJS.Timeout | null;
@@ -74,6 +88,7 @@ class PayloadTooLargeError extends Error {}
 
 const MAX_JSON_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_UPLOAD_BODY_BYTES = MAX_ATTACHMENT_BYTES + 512 * 1024;
+const MAX_ANNOTATION_UPLOAD_BYTES = MAX_ANNOTATION_IMAGE_BYTES + 512 * 1024;
 
 function readRawBody(req: http.IncomingMessage, maxBytes = MAX_UPLOAD_BODY_BYTES): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -425,6 +440,7 @@ export async function startServer(
   const projectContexts = new Map<string, ProjectContext>();
   let shuttingDown = false;
   let embeddedRelay: RunningRelayHandle | null = null;
+  const captureManager = new GlobalCaptureManager();
 
   const redactSyncConfig = (cfg: SyncConfig) => ({
     provider: cfg.provider === 'github-gist' ? 'github-gist' : 'relay',
@@ -556,10 +572,12 @@ export async function startServer(
 
     const storage = prebuiltStorage ?? new BoardStorage(normalized);
     storage.ensureInitialized();
+    const annotations = new AnnotationStorage(normalized, storage.dirName);
 
     const ctx: ProjectContext = {
       projectPath: normalized,
       storage,
+      annotations,
       sseClients: new Set<http.ServerResponse>(),
       watcher: null,
       watchTimer: null,
@@ -571,6 +589,10 @@ export async function startServer(
     try {
       const watcher = fs.watch(storage.dirPath, (_eventType, filename) => {
         if (!filename || filename.endsWith('.tmp')) return;
+        const normFilename = String(filename).replace(/\\/g, '/');
+        if (normFilename === 'annotations' || normFilename.startsWith('annotations/')) {
+          return;
+        }
         if (ctx.watchTimer) clearTimeout(ctx.watchTimer);
         ctx.watchTimer = setTimeout(() => {
           broadcast(ctx, 'sync', { file: filename, ts: Date.now() });
@@ -1484,6 +1506,614 @@ export async function startServer(
         }
       }
 
+      // Image annotation sessions & capture routes
+      if (rawReqPath.startsWith('/api/annotations/sessions/')) {
+        const rawRest = rawReqPath.slice('/api/annotations/sessions/'.length);
+        const rawParts = rawRest.split('/');
+        if (rawParts.some((seg) => seg && isUnsafeAttachmentSegment(seg))) {
+          return sendJson(res, 400, { error: 'Invalid annotation path segment' });
+        }
+      }
+
+      if (method === 'GET' && pathname === '/api/annotations/sessions') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        return sendJson(res, 200, { sessions: ctx.annotations.listSessions() });
+      }
+
+      if (method === 'POST' && pathname === '/api/annotations/sessions') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        const body = await readBody(req);
+        const name = typeof body.name === 'string' ? body.name : undefined;
+        const session = ctx.annotations.createSession(name);
+        broadcast(ctx, 'annotations', {
+          action: 'session-created',
+          sessionId: session.id,
+          ts: Date.now(),
+        });
+        return sendJson(res, 201, {
+          ...session,
+          jsonPath: ctx.annotations.getSessionJsonRelPath(session.id),
+        });
+      }
+
+      if (pathname.startsWith('/api/annotations/sessions/')) {
+        const rest = pathname.slice('/api/annotations/sessions/'.length);
+        const parts = rest.split('/').map((s) => decodeURIComponent(s));
+        let sessionId = '';
+        try {
+          sessionId = validateSessionId(parts[0] || '');
+        } catch (err) {
+          return sendJson(res, 400, {
+            error: err instanceof Error ? err.message : 'Invalid session ID',
+          });
+        }
+
+        if (parts.length === 1) {
+          const ctx = getProjectCtxOrRespond();
+          if (!ctx) return;
+
+          if (method === 'GET') {
+            const session = ctx.annotations.readSession(sessionId);
+            if (!session) return sendJson(res, 404, { error: 'Annotation session not found' });
+            return sendJson(res, 200, {
+              ...session,
+              jsonPath: ctx.annotations.getSessionJsonRelPath(session.id),
+            });
+          }
+
+          if (method === 'PATCH') {
+            const body = await readBody(req);
+            if (typeof body.name !== 'string' || !body.name.trim()) {
+              return sendJson(res, 400, { error: 'Session name is required' });
+            }
+            const updated = ctx.annotations.renameSession(sessionId, body.name);
+            if (!updated) return sendJson(res, 404, { error: 'Annotation session not found' });
+            broadcast(ctx, 'annotations', {
+              action: 'session-updated',
+              sessionId,
+              ts: Date.now(),
+            });
+            return sendJson(res, 200, {
+              ...updated,
+              jsonPath: ctx.annotations.getSessionJsonRelPath(updated.id),
+            });
+          }
+
+          if (method === 'DELETE') {
+            const capStatus = captureManager.getStatus();
+            if (
+              capStatus.armed &&
+              capStatus.sessionId === sessionId &&
+              capStatus.projectPath &&
+              isSameProjectPath(capStatus.projectPath, ctx.projectPath)
+            ) {
+              captureManager.stop();
+            }
+            const ok = ctx.annotations.deleteSession(sessionId);
+            if (!ok) return sendJson(res, 404, { error: 'Annotation session not found' });
+            broadcast(ctx, 'annotations', {
+              action: 'session-deleted',
+              sessionId,
+              ts: Date.now(),
+            });
+            return sendJson(res, 200, { ok: true });
+          }
+        }
+
+        if (parts.length === 2 && parts[1] === 'create-task' && method === 'POST') {
+          const ctx = getProjectCtxOrRespond();
+          if (!ctx) return;
+          const session = ctx.annotations.readSession(sessionId);
+          if (!session) return sendJson(res, 404, { error: 'Annotation session not found' });
+
+          const body = await readBody(req);
+          const requestedImageId =
+            typeof body.imageId === 'string' && body.imageId.trim() ? body.imageId.trim() : null;
+          const targetImages = requestedImageId
+            ? session.images.filter((img) => img.id === requestedImageId)
+            : session.images;
+          if (requestedImageId && targetImages.length === 0) {
+            return sendJson(res, 404, { error: 'Image not found in session' });
+          }
+
+          const board = ctx.storage.readBoard();
+          const nonQuestionsCat =
+            board.categories.find((c) => c.id !== QUESTIONS_CATEGORY_ID) ?? board.categories[0];
+          const category =
+            typeof body.categoryId === 'string' && body.categoryId.trim()
+              ? body.categoryId.trim()
+              : nonQuestionsCat?.id;
+          const priority = normalizePriority(body.priority) ?? 'normal';
+
+          const defaultTitle =
+            targetImages.length === 1
+              ? `Annotated screenshot: ${targetImages[0].filename}`
+              : `Annotation session: ${session.name}`;
+          const title =
+            typeof body.title === 'string' && body.title.trim() ? body.title.trim() : defaultTitle;
+
+          const lines: string[] = [
+            `Source session: ${session.name} (${ctx.annotations.getSessionJsonRelPath(session.id)})`,
+          ];
+          const oversizeFiles: string[] = [];
+          for (const img of targetImages) {
+            lines.push(`- Image ${img.filename} (${img.width}x${img.height}) at ${img.path}`);
+            for (let idx = 0; idx < img.annotations.length; idx++) {
+              const ann = img.annotations[idx];
+              const coordStr =
+                ann.kind === 'box'
+                  ? `box (${ann.x},${ann.y} ${ann.w}x${ann.h})`
+                  : `point (${ann.x},${ann.y})`;
+              const note = ann.text?.trim() ? ann.text.trim() : '(no note)';
+              lines.push(`  ${idx + 1}. [${coordStr}] ${note}`);
+            }
+          }
+
+          let task = ctx.storage.addTask({
+            title,
+            category,
+            priority,
+            stage: 'inbox',
+            description: lines.join('\n'),
+            createdBy: 'human',
+          });
+
+          const snapshotPayload = {
+            sessionId: session.id,
+            sessionName: session.name,
+            sessionJsonPath: ctx.annotations.getSessionJsonRelPath(session.id),
+            images: targetImages,
+          };
+          ctx.storage.attachJsonSnapshot(task.id, snapshotPayload, {
+            name: 'annotations.json',
+            summary: `${targetImages.length} image(s) from ${session.name}`,
+          });
+
+          for (const img of targetImages) {
+            const resolved = ctx.annotations.resolveImageFile(session.id, img.filename);
+            if (!resolved) continue;
+            const buf = fs.readFileSync(resolved.fullPath);
+            if (buf.length <= MAX_ATTACHMENT_BYTES) {
+              ctx.storage.attachBuffer(task.id, buf, img.filename, {
+                mime: img.mime,
+                summary: `${img.width}x${img.height} annotated image`,
+                alreadySanitized: true,
+              });
+            } else {
+              oversizeFiles.push(img.path);
+            }
+          }
+
+          if (oversizeFiles.length > 0) {
+            ctx.storage.updateTask(task.id, {
+              description: `${lines.join('\n')}\n\nNote: Large image(s) kept at: ${oversizeFiles.join(', ')}`,
+            });
+          }
+
+          for (const img of targetImages) {
+            for (const ann of img.annotations) {
+              ctx.annotations.updateAnnotation(session.id, img.id, ann.id, { taskId: task.id });
+            }
+          }
+
+          task = ctx.storage.readBoard().tasks.find((t) => t.id === task.id) ?? task;
+          const updatedSession = ctx.annotations.readSession(session.id) ?? session;
+          broadcast(ctx, 'annotations', {
+            action: 'task-created',
+            sessionId: session.id,
+            taskId: task.id,
+            ts: Date.now(),
+          });
+          return sendJson(res, 201, { task, session: updatedSession });
+        }
+
+        if (parts.length === 2 && parts[1] === 'images' && method === 'POST') {
+          const ctx = getProjectCtxOrRespond();
+          if (!ctx) return;
+          if (!ctx.annotations.readSession(sessionId)) {
+            return sendJson(res, 404, { error: 'Annotation session not found' });
+          }
+
+          const contentType = String(req.headers['content-type'] || '');
+          const lowerCt = contentType.toLowerCase();
+          let imgBuf: Buffer;
+          let filename: string | undefined;
+          let mime: string | undefined;
+          let width: number | undefined;
+          let height: number | undefined;
+          let source: string | undefined;
+
+          try {
+            if (lowerCt.includes('multipart/form-data')) {
+              const rawBuf = await readRawBody(req, MAX_ANNOTATION_UPLOAD_BYTES);
+              const parsed = parseMultipartFormData(rawBuf, contentType);
+              if (!parsed.file) {
+                return sendJson(res, 400, { error: 'Missing file field in multipart upload' });
+              }
+              imgBuf = parsed.file.data;
+              filename = parsed.fields.filename?.trim() || parsed.file.filename || undefined;
+              mime = parsed.file.contentType;
+              source = parsed.fields.source?.trim() || 'upload';
+            } else if (lowerCt.includes('application/json') || !lowerCt) {
+              const body = await readBody(req, MAX_ANNOTATION_UPLOAD_BYTES);
+              if (typeof body.content !== 'string' || !body.content.trim()) {
+                return sendJson(res, 400, { error: 'Image "content" (base64 or data URL) is required' });
+              }
+              let base64 = body.content.trim();
+              let dataUrlMime: string | undefined;
+              const dataUrlMatch = base64.match(/^data:([^;]+);base64,(.+)$/s);
+              if (dataUrlMatch) {
+                dataUrlMime = dataUrlMatch[1];
+                base64 = dataUrlMatch[2];
+              }
+              imgBuf = Buffer.from(base64, 'base64');
+              filename = typeof body.filename === 'string' && body.filename.trim() ? body.filename : undefined;
+              mime = typeof body.mime === 'string' && body.mime.trim() ? body.mime : dataUrlMime;
+              width = typeof body.width === 'number' ? body.width : undefined;
+              height = typeof body.height === 'number' ? body.height : undefined;
+              source = typeof body.source === 'string' ? body.source : 'upload';
+            } else {
+              imgBuf = await readRawBody(req, MAX_ANNOTATION_IMAGE_BYTES);
+              filename = reqUrl.searchParams.get('filename') || undefined;
+              mime = contentType.split(';')[0]?.trim() || undefined;
+              source = reqUrl.searchParams.get('source') || 'upload';
+            }
+          } catch (err) {
+            if (err instanceof PayloadTooLargeError) {
+              return sendJson(res, 413, { error: err.message });
+            }
+            return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
+
+          let image;
+          try {
+            image = ctx.annotations.addImageBuffer(sessionId, imgBuf, {
+              filename,
+              mime,
+              width,
+              height,
+              source,
+            });
+          } catch (err) {
+            if ((err as { code?: string }).code === 'IMAGE_TOO_LARGE') {
+              return sendJson(res, 413, { error: (err as Error).message });
+            }
+            return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
+
+          const updatedSession = ctx.annotations.readSession(sessionId);
+          broadcast(ctx, 'annotations', {
+            action: 'image-added',
+            sessionId,
+            image,
+            ts: Date.now(),
+          });
+          return sendJson(res, 201, { image, session: updatedSession });
+        }
+
+        if (parts.length === 3 && parts[1] === 'images') {
+          const ctx = getProjectCtxOrRespond();
+          if (!ctx) return;
+          const targetSeg = parts[2];
+
+          if (method === 'GET') {
+            let resolved;
+            try {
+              resolved = ctx.annotations.resolveImageFile(sessionId, targetSeg);
+            } catch (err) {
+              return sendJson(res, 400, {
+                error: err instanceof Error ? err.message : 'Invalid image filename',
+              });
+            }
+            if (!resolved) {
+              return sendJson(res, 404, { error: 'Annotation image not found' });
+            }
+            const content = fs.readFileSync(resolved.fullPath);
+            const rawMime = resolved.image.mime || 'image/png';
+            const safeMime =
+              rawMime.includes('html') || rawMime.includes('svg')
+                ? 'text/plain; charset=utf-8'
+                : rawMime;
+            res.writeHead(200, {
+              'Content-Type': safeMime,
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            res.end(content);
+            return;
+          }
+
+          if (method === 'DELETE') {
+            const ok = ctx.annotations.deleteImage(sessionId, targetSeg);
+            if (!ok) return sendJson(res, 404, { error: 'Annotation image not found' });
+            const updatedSession = ctx.annotations.readSession(sessionId);
+            broadcast(ctx, 'annotations', {
+              action: 'image-deleted',
+              sessionId,
+              imageId: targetSeg,
+              ts: Date.now(),
+            });
+            return sendJson(res, 200, { ok: true, session: updatedSession });
+          }
+        }
+
+        if (parts.length === 4 && parts[1] === 'images' && parts[3] === 'annotations' && method === 'POST') {
+          const ctx = getProjectCtxOrRespond();
+          if (!ctx) return;
+          const imageId = parts[2];
+          const body = await readBody(req);
+          const kind: AnnotationKind = body.kind === 'box' ? 'box' : body.kind === 'point' ? 'point' : (null as unknown as AnnotationKind);
+          if (!kind) {
+            return sendJson(res, 400, { error: 'Annotation "kind" must be "point" or "box"' });
+          }
+          if (typeof body.x !== 'number' || typeof body.y !== 'number') {
+            return sendJson(res, 400, { error: 'Numeric x and y coordinates are required' });
+          }
+          if (kind === 'box' && (typeof body.w !== 'number' || typeof body.h !== 'number' || body.w <= 0 || body.h <= 0)) {
+            return sendJson(res, 400, { error: 'Box annotations require positive numeric w and h' });
+          }
+
+          const annotation = ctx.annotations.addAnnotation(sessionId, imageId, {
+            kind,
+            x: body.x,
+            y: body.y,
+            w: typeof body.w === 'number' ? body.w : undefined,
+            h: typeof body.h === 'number' ? body.h : undefined,
+            nx: typeof body.nx === 'number' ? body.nx : undefined,
+            ny: typeof body.ny === 'number' ? body.ny : undefined,
+            nw: typeof body.nw === 'number' ? body.nw : undefined,
+            nh: typeof body.nh === 'number' ? body.nh : undefined,
+            text: typeof body.text === 'string' ? body.text : '',
+          });
+          if (!annotation) {
+            return sendJson(res, 404, { error: 'Annotation session or image not found' });
+          }
+          const session = ctx.annotations.readSession(sessionId);
+          const image = session?.images.find((i) => i.id === imageId) ?? null;
+          broadcast(ctx, 'annotations', {
+            action: 'annotation-added',
+            sessionId,
+            imageId,
+            annotation,
+            ts: Date.now(),
+          });
+          return sendJson(res, 201, { annotation, image, session });
+        }
+
+        if (parts.length === 5 && parts[1] === 'images' && parts[3] === 'annotations') {
+          const ctx = getProjectCtxOrRespond();
+          if (!ctx) return;
+          const imageId = parts[2];
+          const annId = parts[4];
+
+          if (method === 'PATCH') {
+            const body = await readBody(req);
+            const updated = ctx.annotations.updateAnnotation(sessionId, imageId, annId, {
+              text: typeof body.text === 'string' ? body.text : undefined,
+              x: typeof body.x === 'number' ? body.x : undefined,
+              y: typeof body.y === 'number' ? body.y : undefined,
+              w: typeof body.w === 'number' ? body.w : undefined,
+              h: typeof body.h === 'number' ? body.h : undefined,
+              nx: typeof body.nx === 'number' ? body.nx : undefined,
+              ny: typeof body.ny === 'number' ? body.ny : undefined,
+              nw: typeof body.nw === 'number' ? body.nw : undefined,
+              nh: typeof body.nh === 'number' ? body.nh : undefined,
+              taskId:
+                typeof body.taskId === 'string' || body.taskId === null ? body.taskId : undefined,
+            });
+            if (!updated) return sendJson(res, 404, { error: 'Annotation not found' });
+            const session = ctx.annotations.readSession(sessionId);
+            const image = session?.images.find((i) => i.id === imageId) ?? null;
+            broadcast(ctx, 'annotations', {
+              action: 'annotation-updated',
+              sessionId,
+              imageId,
+              annotation: updated,
+              ts: Date.now(),
+            });
+            return sendJson(res, 200, { annotation: updated, image, session });
+          }
+
+          if (method === 'DELETE') {
+            const ok = ctx.annotations.deleteAnnotation(sessionId, imageId, annId);
+            if (!ok) return sendJson(res, 404, { error: 'Annotation not found' });
+            const session = ctx.annotations.readSession(sessionId);
+            const image = session?.images.find((i) => i.id === imageId) ?? null;
+            broadcast(ctx, 'annotations', {
+              action: 'annotation-deleted',
+              sessionId,
+              imageId,
+              annotationId: annId,
+              ts: Date.now(),
+            });
+            return sendJson(res, 200, { ok: true, image, session });
+          }
+        }
+      }
+
+      if (method === 'GET' && pathname === '/api/capture/status') {
+        captureManager.syncConfigFromDisk();
+        return sendJson(res, 200, captureManager.getStatus());
+      }
+
+      if (method === 'PATCH' && pathname === '/api/capture/config') {
+        const body = await readBody(req);
+        try {
+          const prevStatus = captureManager.getStatus();
+          const savedCfg = writeCaptureConfig({
+            hotkey: typeof body.hotkey === 'string' ? body.hotkey : undefined,
+            target:
+              body.target === 'screen' || body.target === 'window'
+                ? (body.target as CaptureTargetMode)
+                : undefined,
+          });
+          if (prevStatus.armed && prevStatus.projectPath && prevStatus.sessionId) {
+            const targetCtx = getOrCreateContext(prevStatus.projectPath);
+            const targetSessionId = prevStatus.sessionId;
+            await captureManager.start({
+              projectPath: targetCtx.projectPath,
+              sessionId: targetSessionId,
+              config: savedCfg,
+              onCapture: async (buf, source) => {
+                const image = targetCtx.annotations.addImageBuffer(targetSessionId, buf, {
+                  mime: 'image/png',
+                  source,
+                });
+                broadcast(targetCtx, 'annotations', {
+                  action: 'image-added',
+                  sessionId: targetSessionId,
+                  image,
+                  ts: Date.now(),
+                });
+              },
+              onError: (msg) => {
+                broadcast(targetCtx, 'annotations', {
+                  action: 'capture-error',
+                  error: msg,
+                  ts: Date.now(),
+                });
+              },
+            });
+          } else {
+            captureManager.syncConfigFromDisk();
+          }
+          return sendJson(res, 200, captureManager.getStatus());
+        } catch (err) {
+          const status = (err as { statusCode?: number }).statusCode || 400;
+          return sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/capture/start') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        const body = await readBody(req);
+        try {
+          const nextCfg = writeCaptureConfig({
+            hotkey: typeof body.hotkey === 'string' ? body.hotkey : undefined,
+            target:
+              body.target === 'screen' || body.target === 'window'
+                ? (body.target as CaptureTargetMode)
+                : undefined,
+          });
+
+          let sessionId =
+            typeof body.sessionId === 'string' && body.sessionId.trim()
+              ? validateSessionId(body.sessionId)
+              : null;
+          if (sessionId) {
+            if (!ctx.annotations.readSession(sessionId)) {
+              return sendJson(res, 404, { error: 'Annotation session not found' });
+            }
+          } else {
+            const existing = ctx.annotations.listSessions();
+            sessionId = existing.length > 0 ? existing[0].id : ctx.annotations.createSession().id;
+          }
+
+          const targetSessionId = sessionId;
+          const status = await captureManager.start({
+            projectPath: ctx.projectPath,
+            sessionId: targetSessionId,
+            config: nextCfg,
+            onCapture: async (buf, source) => {
+              const image = ctx.annotations.addImageBuffer(targetSessionId, buf, {
+                mime: 'image/png',
+                source,
+              });
+              broadcast(ctx, 'annotations', {
+                action: 'image-added',
+                sessionId: targetSessionId,
+                image,
+                ts: Date.now(),
+              });
+            },
+            onError: (msg) => {
+              broadcast(ctx, 'annotations', {
+                action: 'capture-error',
+                error: msg,
+                ts: Date.now(),
+              });
+            },
+          });
+          broadcast(ctx, 'annotations', {
+            action: 'capture-status',
+            status,
+            ts: Date.now(),
+          });
+          return sendJson(res, 200, status);
+        } catch (err) {
+          const status = (err as { statusCode?: number }).statusCode || 400;
+          return sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/capture/stop') {
+        const status = captureManager.stop();
+        for (const openCtx of projectContexts.values()) {
+          broadcast(openCtx, 'annotations', {
+            action: 'capture-status',
+            status,
+            ts: Date.now(),
+          });
+        }
+        return sendJson(res, 200, status);
+      }
+
+      if (method === 'POST' && pathname === '/api/capture/snap') {
+        const ctx = getProjectCtxOrRespond();
+        if (!ctx) return;
+        const body = await readBody(req);
+        let sessionId =
+          typeof body.sessionId === 'string' && body.sessionId.trim()
+            ? validateSessionId(body.sessionId)
+            : null;
+        if (sessionId) {
+          if (!ctx.annotations.readSession(sessionId)) {
+            return sendJson(res, 404, { error: 'Annotation session not found' });
+          }
+        } else {
+          const existing = ctx.annotations.listSessions();
+          sessionId = existing.length > 0 ? existing[0].id : ctx.annotations.createSession().id;
+        }
+
+        const cfg = readCaptureConfig();
+        const target =
+          body.target === 'screen' || body.target === 'window'
+            ? normalizeCaptureTarget(body.target)
+            : cfg.target;
+
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cork-snap-'));
+        const tmpFile = path.join(tmpDir, 'snap.png');
+        try {
+          const dims = await captureNativeScreenshot(tmpFile, target);
+          const buf = fs.readFileSync(tmpFile);
+          const image = ctx.annotations.addImageBuffer(sessionId, buf, {
+            mime: 'image/png',
+            width: dims.width,
+            height: dims.height,
+            source: `snap:${target}`,
+          });
+          const session = ctx.annotations.readSession(sessionId);
+          broadcast(ctx, 'annotations', {
+            action: 'image-added',
+            sessionId,
+            image,
+            ts: Date.now(),
+          });
+          return sendJson(res, 201, { image, session });
+        } catch (err) {
+          return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        } finally {
+          try {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      }
+
       sendJson(res, 404, { error: 'Route not found' });
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
@@ -1500,6 +2130,7 @@ export async function startServer(
   let onSignal: (() => void) | null = null;
 
   const cleanupAllContexts = () => {
+    captureManager.stop();
     for (const key of [...projectContexts.keys()]) {
       closeContext(key);
     }
