@@ -2786,13 +2786,16 @@ describe('cork core test suite', () => {
     await harness.exports.loadArchive();
     assert.ok(harness.getEl('archive-tbody').innerHTML.includes('All 12 tests passed'));
 
-    // AGENT_SNIPPET documents two-phase workflow, opt-in needsReview gate, and disk paths
+    // AGENT_SNIPPET documents two-phase workflow, opt-in needsReview gate, annotations, and disk paths
     assert.ok(AGENT_SNIPPET.includes('.cork/backlog.jsonc'));
     assert.ok(AGENT_SNIPPET.includes('.cork/archive.json'));
     assert.ok(AGENT_SNIPPET.includes('.cork/attachments/'));
+    assert.ok(AGENT_SNIPPET.includes('.cork/annotations/'));
     assert.ok(AGENT_SNIPPET.includes('cork triage'));
     assert.ok(AGENT_SNIPPET.includes('cork list --actionable --json'));
     assert.ok(AGENT_SNIPPET.includes('cork review'));
     assert.ok(AGENT_SNIPPET.includes('needsReview'));
+    assert.ok(AGENT_SNIPPET.includes('cork annotations list'));
+    assert.ok(AGENT_SNIPPET.includes('cork annotations done'));
   });
 });

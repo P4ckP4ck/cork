@@ -75,6 +75,7 @@ const BOOLEAN_FLAGS = new Set([
   'restart',
   'needs-review',
   'no-needs-review',
+  'keep-empty',
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -1212,6 +1213,157 @@ async function main() {
       break;
     }
 
+    case 'ann':
+    case 'annotations': {
+      const annStorage = new AnnotationStorage(cwd, storage.dirName);
+      const sub = positional[1] || 'list';
+
+      if (sub === 'list') {
+        const requestedSession = getFlag(flags, 'session', 's');
+        let sessions;
+        if (requestedSession) {
+          const cleanId = validateSessionId(requestedSession);
+          const session = annStorage.readSession(cleanId);
+          if (!session) {
+            console.error(`Error: Annotation session "${cleanId}" not found.`);
+            process.exit(1);
+          }
+          sessions = [{ ...session, jsonPath: annStorage.getSessionJsonRelPath(session.id) }];
+        } else {
+          sessions = annStorage
+            .listSessions()
+            .map((summary) => {
+              const session = annStorage.readSession(summary.id);
+              if (!session) return null;
+              return { ...session, jsonPath: annStorage.getSessionJsonRelPath(session.id) };
+            })
+            .filter((s): s is NonNullable<typeof s> => s !== null);
+        }
+
+        if (flags['json']) {
+          console.log(JSON.stringify(requestedSession ? sessions[0] : { sessions }));
+          return;
+        }
+
+        if (sessions.length === 0) {
+          console.log('No active annotation sessions.');
+          return;
+        }
+        for (const session of sessions) {
+          console.log(`${session.id} (${session.name}) — ${session.jsonPath}`);
+          if (session.images.length === 0) {
+            console.log('  (no images)');
+            continue;
+          }
+          for (const img of session.images) {
+            const imgTaskSuffix = img.taskId ? ` [task ${img.taskId}]` : '';
+            console.log(
+              `  ${img.id} | ${img.filename} (${img.width}x${img.height}) | ${img.path}${imgTaskSuffix}`
+            );
+            for (const ann of img.annotations) {
+              const coords =
+                ann.kind === 'box'
+                  ? `box (${ann.x},${ann.y} ${ann.w}x${ann.h})`
+                  : `point (${ann.x},${ann.y})`;
+              const taskSuffix = ann.taskId ? ` [task ${ann.taskId}]` : '';
+              const note = ann.text?.trim() ? ann.text.trim() : '(no note)';
+              console.log(`    ${ann.id} | ${coords}${taskSuffix}: ${note}`);
+            }
+          }
+        }
+        return;
+      }
+
+      if (sub === 'done' || sub === 'rm') {
+        const forTaskId = getFlag(flags, 'for', 'task', 'related');
+        if (forTaskId) {
+          const result = annStorage.pruneByTaskIds([forTaskId]);
+          console.log(JSON.stringify({ ok: true, ...result }));
+          return;
+        }
+
+        const rawSessionId = positional[2] ?? getFlag(flags, 'session', 's');
+        const imageId = positional[3];
+        const annotationId = positional[4];
+        if (!rawSessionId) {
+          console.error(
+            'Error: Session ID (or --for <taskId>) is required. Example: cork annotations done <sessionId> [<imageId> [<annotationId>]]'
+          );
+          process.exit(1);
+        }
+
+        const cleanSessionId = validateSessionId(rawSessionId);
+        const pruneEmpty = !Boolean(flags['keep-empty']);
+
+        if (annotationId) {
+          const result = annStorage.completeAnnotation(cleanSessionId, imageId, annotationId, {
+            pruneEmpty,
+          });
+          if (!result) {
+            console.error(
+              `Annotation "${annotationId}" on image "${imageId}" in session "${cleanSessionId}" not found.`
+            );
+            process.exit(1);
+          }
+          console.log(JSON.stringify({ ok: true, ...result }));
+          return;
+        }
+
+        if (imageId) {
+          const result = annStorage.completeImage(cleanSessionId, imageId, {
+            pruneEmptySession: pruneEmpty,
+          });
+          if (!result) {
+            console.error(`Image "${imageId}" in session "${cleanSessionId}" not found.`);
+            process.exit(1);
+          }
+          console.log(JSON.stringify({ ok: true, ...result }));
+          return;
+        }
+
+        const existing = annStorage.readSession(cleanSessionId);
+        if (!existing) {
+          console.error(`Annotation session "${cleanSessionId}" not found.`);
+          process.exit(1);
+        }
+        const removedAnnotations = existing.images.reduce(
+          (acc, img) => acc + img.annotations.length,
+          0
+        );
+        const removedImages = existing.images.map((img) => img.id);
+        annStorage.deleteSession(cleanSessionId);
+        console.log(
+          JSON.stringify({
+            ok: true,
+            removedAnnotations,
+            removedImages,
+            removedSessions: [cleanSessionId],
+            touchedSessions: [],
+          })
+        );
+        return;
+      }
+
+      if (sub === 'prune') {
+        const taskId = getFlag(flags, 'for', 'task', 'related') ?? positional[2];
+        if (!taskId) {
+          console.error(
+            'Error: Task ID is required. Example: cork annotations prune --for t-101'
+          );
+          process.exit(1);
+        }
+        const result = annStorage.pruneByTaskIds([taskId]);
+        console.log(JSON.stringify({ ok: true, ...result }));
+        return;
+      }
+
+      console.error(
+        `Error: Unknown annotations subcommand "${sub}". Use: list, done, rm, or prune.`
+      );
+      process.exit(1);
+      break;
+    }
+
     case 'capture': {
       storage.ensureInitialized();
       const annStorage = new AnnotationStorage(cwd, storage.dirName);
@@ -1297,6 +1449,12 @@ async function main() {
                                      Search/list archived tasks (alias: history)
   cork capture [--session <id>] [--target screen|window] [--json]
                                      Capture a screenshot into an image annotation session
+  cork annotations [list] [--session <id>] [--json]
+                                     List active screenshot annotation sessions and markup
+  cork annotations done <sessionId> [<imageId> [<annotationId>]] [--keep-empty]
+                                     Prune completed annotations, screenshots, or sessions (alias: rm)
+  cork annotations prune --for <taskId>
+                                     Prune annotations and screenshots linked to a task ID
   cork init-agent [file] [--update]  Add or update cork instructions for coding agents
   cork relay [--port <n>] [--host <addr>] [--data <dir>] [--token <secret>] [--public-url <url>]
                                      Start self-hosted Mobile PWA & sync relay server

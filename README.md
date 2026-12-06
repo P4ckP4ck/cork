@@ -56,6 +56,7 @@ Bird's-eye grid view with priority accents, description/agent indicators, and a 
 - **Single shared server & project switcher:** Running `cork` in additional repositories automatically registers them in `~/.cork/projects.json`, reuses the active local server, and opens the board in the collapsible **Projects** sidebar (`[`). Pass `--standalone` or `--port <n>` when you want an isolated instance.
 - **One-click Agent Setup:** Inject or update tailored `cork` workflow instructions into `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, or a custom markdown file directly from the UI (**Agent setup** button) or via `cork init-agent`.
 - **Agent Questions & Clarifications:** Coding agents can post question cards in the **Questions** column (`cork ask ... --for <taskId> --by agent`) when a task needs human clarification, hold off on blocked tasks while continuing unblocked work, and resume once you reply in the UI or via `cork answer`.
+- **Image Annotator Mode (Prune on Completion):** Capture screenshots via a global hotkey, **Snap**, **Share Screen**, clipboard paste, drag-and-drop, or `cork capture`, add point notes or bounding boxes in `.cork/annotations/<sessionId>/session.json`, and turn markup into tasks (**Create Task**) or let agents inspect via `cork annotations list --json`. Completing linked tasks (`cork done`) or running `cork annotations done` automatically prunes completed annotations, screenshot files, and empty sessions so images never bloat the repo.
 - **Live SSE sync & Light/Dark themes:** Edits made by coding agents via the CLI or `.cork/backlog.jsonc` appear instantly in the browser.
 
 ---
@@ -133,6 +134,14 @@ cork reopen <id>                   Restore task back to active backlog
 cork rm <id>                       Delete task from backlog or archive
 cork archived [--search "..."] [--json]
                                    Search/list archived tasks (alias: history)
+cork capture [--session <id>] [--target screen|window] [--json]
+                                   Capture a screenshot into an image annotation session
+cork annotations [list] [--session <id>] [--json]
+                                   List active screenshot annotation sessions and markup
+cork annotations done <sessionId> [<imageId> [<annotationId>]] [--keep-empty]
+                                   Prune completed annotations, screenshots, or sessions (alias: rm)
+cork annotations prune --for <taskId>
+                                   Prune annotations and screenshots linked to a task ID
 cork init-agent [file] [--update]  Add or update cork instructions for coding agents
 cork relay [--port <n>] [--host <addr>] [--data <dir>] [--token <secret>] [--public-url <url>]
                                    Start self-hosted Mobile PWA & sync relay server
@@ -280,7 +289,8 @@ Deploy your own serverless relay on Cloudflare's free tier (Cloudflare Workers +
 | `/` or `Ctrl+K` | Focus search |
 | `V` | Cycle view (`Board` / `List` / `Tiles`) |
 | `[` | Toggle Projects sidebar |
-| `1` / `2` | Switch `Board` / `Archive` tab |
+| `1` / `2` / `3` | Switch `Board` / `Archive` / `Annotator` tab |
+| `←` / `→` | Previous / Next image (in Annotator) |
 | `Ctrl/Cmd+Enter` | Save open modal or Detail Side Pane |
 | `Esc` | Close modal, popover, detail pane, or composer |
 | `?` | Toggle keyboard shortcuts modal |
@@ -291,6 +301,8 @@ Deploy your own serverless relay on Cloudflare's free tier (Cloudflare Workers +
 
 - `<project>/.cork/backlog.jsonc` — Active categories and open tasks (safe to commit to git).
 - `<project>/.cork/archive.json` — Completed task history.
+- `<project>/.cork/attachments/` — Externalized context snapshots and task attachments.
+- `<project>/.cork/annotations/<sessionId>/` — Active screenshot annotation sessions (`session.json` + images, pruned on completion).
 - `~/.cork/projects.json` (or `$CORK_HOME/projects.json`) — Global registry of projects opened with `cork`.
 - `~/.cork/sync.json` & `~/.cork/sync-state.json` — Relay credentials, auto-sync preference, and idempotent operation state.
 

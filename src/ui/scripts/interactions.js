@@ -2,6 +2,13 @@
 
 /* Navigation & Filters */
 function switchTab(tab) {
+  if (
+    activeTab === 'annotator' &&
+    tab !== 'annotator' &&
+    typeof flushPendingAnnotationTextSave === 'function'
+  ) {
+    void flushPendingAnnotationTextSave();
+  }
   activeTab = tab;
   const isBoard = tab === 'board';
   const isArchive = tab === 'archive';

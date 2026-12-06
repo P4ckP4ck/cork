@@ -283,8 +283,16 @@ export interface AnnotatedImage {
   height: number;
   mime: string;
   source?: string;
+  taskId?: string;
   capturedAt: string;
   annotations: ImageAnnotation[];
+}
+
+export interface AnnotationPruneResult {
+  removedAnnotations: number;
+  removedImages: string[];
+  removedSessions: string[];
+  touchedSessions: string[];
 }
 
 export interface AnnotationSession {

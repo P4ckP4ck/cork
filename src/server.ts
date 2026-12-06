@@ -78,6 +78,9 @@ interface ProjectContext {
   sseClients: Set<http.ServerResponse>;
   watcher: fs.FSWatcher | null;
   watchTimer: NodeJS.Timeout | null;
+  annotationsWatcher: fs.FSWatcher | null;
+  annotationsWatchTimer: NodeJS.Timeout | null;
+  suppressAnnotationsWatchUntil: number;
   syncTimer: NodeJS.Timeout | null;
   syncInFlight: boolean;
   suppressSyncUntil: number;
@@ -541,6 +544,10 @@ export async function startServer(
       clearTimeout(ctx.watchTimer);
       ctx.watchTimer = null;
     }
+    if (ctx.annotationsWatchTimer) {
+      clearTimeout(ctx.annotationsWatchTimer);
+      ctx.annotationsWatchTimer = null;
+    }
     if (ctx.syncTimer) {
       clearTimeout(ctx.syncTimer);
       ctx.syncTimer = null;
@@ -553,6 +560,14 @@ export async function startServer(
       }
       ctx.watcher = null;
     }
+    if (ctx.annotationsWatcher) {
+      try {
+        ctx.annotationsWatcher.close();
+      } catch {
+        // ignore watcher close errors
+      }
+      ctx.annotationsWatcher = null;
+    }
     for (const client of ctx.sseClients) {
       try {
         client.end();
@@ -562,6 +577,45 @@ export async function startServer(
     }
     ctx.sseClients.clear();
     projectContexts.delete(key);
+  };
+
+  const scheduleAnnotationsFsBroadcast = (ctx: ProjectContext, rawFilename?: string | Buffer | null) => {
+    const norm = rawFilename ? String(rawFilename).replace(/\\/g, '/') : '';
+    if (norm.endsWith('.tmp')) return;
+    if (Date.now() < ctx.suppressAnnotationsWatchUntil) return;
+    const parts = norm.split('/').filter(Boolean);
+    const sessionId = parts.length >= 1 && parts[0] !== 'session.json' ? parts[0] : undefined;
+    if (ctx.annotationsWatchTimer) clearTimeout(ctx.annotationsWatchTimer);
+    ctx.annotationsWatchTimer = setTimeout(() => {
+      ctx.annotationsWatchTimer = null;
+      broadcast(ctx, 'annotations', {
+        action: 'fs-changed',
+        ...(sessionId ? { sessionId } : {}),
+        ts: Date.now(),
+      });
+    }, 120);
+  };
+
+  const ensureAnnotationsWatcher = (ctx: ProjectContext) => {
+    if (ctx.annotationsWatcher || !fs.existsSync(ctx.annotations.annotationsDir)) return;
+    const onWatchEvent = (_eventType: string, filename: string | Buffer | null) => {
+      scheduleAnnotationsFsBroadcast(ctx, filename);
+    };
+    try {
+      const watcher = fs.watch(ctx.annotations.annotationsDir, { recursive: true }, onWatchEvent);
+      watcher.on('error', () => {
+        // Guard against unhandled error if annotations dir is removed externally
+      });
+      ctx.annotationsWatcher = watcher;
+    } catch {
+      try {
+        const watcher = fs.watch(ctx.annotations.annotationsDir, onWatchEvent);
+        watcher.on('error', () => {});
+        ctx.annotationsWatcher = watcher;
+      } catch {
+        ctx.annotationsWatcher = null;
+      }
+    }
   };
 
   const getOrCreateContext = (projectPath: string, prebuiltStorage?: BoardStorage): ProjectContext => {
@@ -581,6 +635,9 @@ export async function startServer(
       sseClients: new Set<http.ServerResponse>(),
       watcher: null,
       watchTimer: null,
+      annotationsWatcher: null,
+      annotationsWatchTimer: null,
+      suppressAnnotationsWatchUntil: 0,
       syncTimer: null,
       syncInFlight: false,
       suppressSyncUntil: 0,
@@ -591,6 +648,11 @@ export async function startServer(
         if (!filename || filename.endsWith('.tmp')) return;
         const normFilename = String(filename).replace(/\\/g, '/');
         if (normFilename === 'annotations' || normFilename.startsWith('annotations/')) {
+          ensureAnnotationsWatcher(ctx);
+          const sub = normFilename.startsWith('annotations/')
+            ? normFilename.slice('annotations/'.length)
+            : '';
+          scheduleAnnotationsFsBroadcast(ctx, sub);
           return;
         }
         if (ctx.watchTimer) clearTimeout(ctx.watchTimer);
@@ -615,6 +677,7 @@ export async function startServer(
       ctx.watcher = null;
     }
 
+    ensureAnnotationsWatcher(ctx);
     projectContexts.set(key, ctx);
     return ctx;
   };
@@ -1251,7 +1314,11 @@ export async function startServer(
       if (method === 'POST' && pathname === '/api/tasks/archive') {
         const ctx = getProjectCtxOrRespond();
         if (!ctx) return;
+        ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
         const archived = ctx.storage.archiveDoneTasks('human');
+        if (archived.length > 0) {
+          broadcast(ctx, 'annotations', { action: 'fs-changed', ts: Date.now() });
+        }
         return sendJson(res, 200, {
           archivedCount: archived.length,
           archivedIds: archived.map((t) => t.id),
@@ -1424,7 +1491,11 @@ export async function startServer(
           const ctx = getProjectCtxOrRespond();
           if (!ctx) return;
           const taskId = decodeURIComponent(rest.replace(/\/archive$/, ''));
+          ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
           const archived = ctx.storage.archiveDoneTasks('human', taskId);
+          if (archived.length > 0) {
+            broadcast(ctx, 'annotations', { action: 'fs-changed', ts: Date.now() });
+          }
           return archived.length > 0
             ? sendJson(res, 200, archived[0])
             : sendJson(res, 404, { error: 'Task not found' });
@@ -1498,7 +1569,11 @@ export async function startServer(
           if (method === 'DELETE') {
             const ctx = getProjectCtxOrRespond();
             if (!ctx) return;
+            ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
             const ok = ctx.storage.deleteTask(taskId);
+            if (ok) {
+              broadcast(ctx, 'annotations', { action: 'fs-changed', ts: Date.now() });
+            }
             return ok
               ? sendJson(res, 200, { ok: true })
               : sendJson(res, 404, { error: 'Task not found' });
@@ -1526,7 +1601,9 @@ export async function startServer(
         if (!ctx) return;
         const body = await readBody(req);
         const name = typeof body.name === 'string' ? body.name : undefined;
+        ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
         const session = ctx.annotations.createSession(name);
+        ensureAnnotationsWatcher(ctx);
         broadcast(ctx, 'annotations', {
           action: 'session-created',
           sessionId: session.id,
@@ -1568,6 +1645,7 @@ export async function startServer(
             if (typeof body.name !== 'string' || !body.name.trim()) {
               return sendJson(res, 400, { error: 'Session name is required' });
             }
+            ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
             const updated = ctx.annotations.renameSession(sessionId, body.name);
             if (!updated) return sendJson(res, 404, { error: 'Annotation session not found' });
             broadcast(ctx, 'annotations', {
@@ -1591,6 +1669,7 @@ export async function startServer(
             ) {
               captureManager.stop();
             }
+            ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
             const ok = ctx.annotations.deleteSession(sessionId);
             if (!ok) return sendJson(res, 404, { error: 'Annotation session not found' });
             broadcast(ctx, 'annotations', {
@@ -1692,7 +1771,9 @@ export async function startServer(
             });
           }
 
+          ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
           for (const img of targetImages) {
+            ctx.annotations.setImageTaskId(session.id, img.id, task.id);
             for (const ann of img.annotations) {
               ctx.annotations.updateAnnotation(session.id, img.id, ann.id, { taskId: task.id });
             }
@@ -1769,6 +1850,7 @@ export async function startServer(
 
           let image;
           try {
+            ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
             image = ctx.annotations.addImageBuffer(sessionId, imgBuf, {
               filename,
               mime,
@@ -1826,6 +1908,7 @@ export async function startServer(
           }
 
           if (method === 'DELETE') {
+            ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
             const ok = ctx.annotations.deleteImage(sessionId, targetSeg);
             if (!ok) return sendJson(res, 404, { error: 'Annotation image not found' });
             const updatedSession = ctx.annotations.readSession(sessionId);
@@ -1855,6 +1938,7 @@ export async function startServer(
             return sendJson(res, 400, { error: 'Box annotations require positive numeric w and h' });
           }
 
+          ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
           const annotation = ctx.annotations.addAnnotation(sessionId, imageId, {
             kind,
             x: body.x,
@@ -1890,6 +1974,7 @@ export async function startServer(
 
           if (method === 'PATCH') {
             const body = await readBody(req);
+            ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
             const updated = ctx.annotations.updateAnnotation(sessionId, imageId, annId, {
               text: typeof body.text === 'string' ? body.text : undefined,
               x: typeof body.x === 'number' ? body.x : undefined,
@@ -1917,6 +2002,7 @@ export async function startServer(
           }
 
           if (method === 'DELETE') {
+            ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
             const ok = ctx.annotations.deleteAnnotation(sessionId, imageId, annId);
             if (!ok) return sendJson(res, 404, { error: 'Annotation not found' });
             const session = ctx.annotations.readSession(sessionId);
@@ -1957,6 +2043,7 @@ export async function startServer(
               sessionId: targetSessionId,
               config: savedCfg,
               onCapture: async (buf, source) => {
+                targetCtx.suppressAnnotationsWatchUntil = Date.now() + 250;
                 const image = targetCtx.annotations.addImageBuffer(targetSessionId, buf, {
                   mime: 'image/png',
                   source,
@@ -2018,6 +2105,7 @@ export async function startServer(
             sessionId: targetSessionId,
             config: nextCfg,
             onCapture: async (buf, source) => {
+              ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
               const image = ctx.annotations.addImageBuffer(targetSessionId, buf, {
                 mime: 'image/png',
                 source,
@@ -2089,6 +2177,7 @@ export async function startServer(
         try {
           const dims = await captureNativeScreenshot(tmpFile, target);
           const buf = fs.readFileSync(tmpFile);
+          ctx.suppressAnnotationsWatchUntil = Date.now() + 250;
           const image = ctx.annotations.addImageBuffer(sessionId, buf, {
             mime: 'image/png',
             width: dims.width,

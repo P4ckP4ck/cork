@@ -5,10 +5,11 @@ import {
   normalizeOptionalText,
   validateAttachmentName,
   writeJsonAtomic,
-} from './storage.js';
+} from './fs-utils.js';
 import {
   AnnotatedImage,
   AnnotationKind,
+  AnnotationPruneResult,
   AnnotationSession,
   AnnotationSessionSummary,
   ImageAnnotation,
@@ -279,6 +280,9 @@ export class AnnotationStorage {
         ...(typeof imgObj.source === 'string' && imgObj.source.trim()
           ? { source: imgObj.source.trim() }
           : {}),
+        ...(typeof imgObj.taskId === 'string' && imgObj.taskId.trim()
+          ? { taskId: imgObj.taskId.trim() }
+          : {}),
         capturedAt: typeof imgObj.capturedAt === 'string' ? imgObj.capturedAt : now,
         annotations,
       });
@@ -492,6 +496,18 @@ export class AnnotationStorage {
     return { image, fullPath };
   }
 
+  private unlinkImageFile(sessionDir: string, filename: string): void {
+    const resolvedDir = path.resolve(sessionDir);
+    const fullPath = path.resolve(resolvedDir, filename);
+    if (fullPath.startsWith(resolvedDir + path.sep) && fs.existsSync(fullPath)) {
+      try {
+        fs.unlinkSync(fullPath);
+      } catch {
+        // ignore missing/locked file
+      }
+    }
+  }
+
   public deleteImage(sessionId: string, imageId: string): boolean {
     const session = this.readSession(sessionId);
     if (!session) return false;
@@ -499,19 +515,32 @@ export class AnnotationStorage {
     if (idx === -1) return false;
 
     const [removed] = session.images.splice(idx, 1);
-    const sessionDir = path.resolve(this.resolveSessionDir(sessionId));
-    const fullPath = path.resolve(sessionDir, removed.filename);
-    if (fullPath.startsWith(sessionDir + path.sep) && fs.existsSync(fullPath)) {
-      try {
-        fs.unlinkSync(fullPath);
-      } catch {
-        // ignore missing/locked file
-      }
-    }
+    this.unlinkImageFile(this.resolveSessionDir(sessionId), removed.filename);
 
     session.updatedAt = new Date().toISOString();
     this.saveSession(session);
     return true;
+  }
+
+  public setImageTaskId(
+    sessionId: string,
+    imageId: string,
+    taskId: string | null
+  ): AnnotatedImage | null {
+    const session = this.readSession(sessionId);
+    if (!session) return null;
+    const image = session.images.find((i) => i.id === imageId);
+    if (!image) return null;
+
+    if (taskId === null) {
+      delete image.taskId;
+    } else if (typeof taskId === 'string' && taskId.trim()) {
+      image.taskId = taskId.trim();
+    }
+
+    session.updatedAt = new Date().toISOString();
+    this.saveSession(session);
+    return image;
   }
 
   public addAnnotation(
@@ -682,5 +711,157 @@ export class AnnotationStorage {
     session.updatedAt = new Date().toISOString();
     this.saveSession(session);
     return true;
+  }
+
+  /**
+   * Mark a single annotation completed by removing it and pruning now-empty image/session artifacts.
+   */
+  public completeAnnotation(
+    sessionId: string,
+    imageId: string,
+    annotationId: string,
+    options?: { pruneEmpty?: boolean }
+  ): AnnotationPruneResult | null {
+    const pruneEmpty = options?.pruneEmpty ?? true;
+    const session = this.readSession(sessionId);
+    if (!session) return null;
+    const imgIdx = session.images.findIndex((i) => i.id === imageId || i.filename === imageId);
+    if (imgIdx === -1) return null;
+    const image = session.images[imgIdx];
+    const annIdx = image.annotations.findIndex((a) => a.id === annotationId);
+    if (annIdx === -1) return null;
+
+    image.annotations.splice(annIdx, 1);
+
+    const result: AnnotationPruneResult = {
+      removedAnnotations: 1,
+      removedImages: [],
+      removedSessions: [],
+      touchedSessions: [],
+    };
+
+    const sessionDir = this.resolveSessionDir(session.id);
+    if (pruneEmpty && image.annotations.length === 0) {
+      session.images.splice(imgIdx, 1);
+      this.unlinkImageFile(sessionDir, image.filename);
+      result.removedImages.push(image.id);
+    }
+
+    if (pruneEmpty && session.images.length === 0) {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+      result.removedSessions.push(session.id);
+    } else {
+      session.updatedAt = new Date().toISOString();
+      this.saveSession(session);
+      result.touchedSessions.push(session.id);
+    }
+
+    return result;
+  }
+
+  /**
+   * Mark an annotated image completed by removing it from disk and pruning an empty session.
+   */
+  public completeImage(
+    sessionId: string,
+    imageIdOrFilename: string,
+    options?: { pruneEmptySession?: boolean }
+  ): AnnotationPruneResult | null {
+    const pruneEmptySession = options?.pruneEmptySession ?? true;
+    const session = this.readSession(sessionId);
+    if (!session) return null;
+    const imgIdx = session.images.findIndex(
+      (i) => i.id === imageIdOrFilename || i.filename === imageIdOrFilename
+    );
+    if (imgIdx === -1) return null;
+
+    const [removed] = session.images.splice(imgIdx, 1);
+    const sessionDir = this.resolveSessionDir(session.id);
+    this.unlinkImageFile(sessionDir, removed.filename);
+
+    const result: AnnotationPruneResult = {
+      removedAnnotations: removed.annotations.length,
+      removedImages: [removed.id],
+      removedSessions: [],
+      touchedSessions: [],
+    };
+
+    if (pruneEmptySession && session.images.length === 0) {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+      result.removedSessions.push(session.id);
+    } else {
+      session.updatedAt = new Date().toISOString();
+      this.saveSession(session);
+      result.touchedSessions.push(session.id);
+    }
+
+    return result;
+  }
+
+  /**
+   * Prune annotations and images linked to completed/deleted task IDs across all sessions.
+   */
+  public pruneByTaskIds(taskIds: string[]): AnnotationPruneResult {
+    const result: AnnotationPruneResult = {
+      removedAnnotations: 0,
+      removedImages: [],
+      removedSessions: [],
+      touchedSessions: [],
+    };
+    const idSet = new Set(taskIds.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean));
+    if (idSet.size === 0 || !fs.existsSync(this.annotationsDir)) {
+      return result;
+    }
+
+    const entries = fs.readdirSync(this.annotationsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      let session: AnnotationSession | null = null;
+      try {
+        session = this.readSession(entry.name);
+      } catch {
+        continue;
+      }
+      if (!session) continue;
+
+      let sessionChanged = false;
+      const sessionDir = this.resolveSessionDir(session.id);
+      const remainingImages: AnnotatedImage[] = [];
+
+      for (const img of session.images) {
+        const beforeCount = img.annotations.length;
+        img.annotations = img.annotations.filter((ann) => !(ann.taskId && idSet.has(ann.taskId)));
+        const removedHere = beforeCount - img.annotations.length;
+        const imageMatchedTask = Boolean(img.taskId && idSet.has(img.taskId));
+
+        if (removedHere > 0 || imageMatchedTask) {
+          sessionChanged = true;
+          result.removedAnnotations += removedHere;
+          if (img.annotations.length === 0) {
+            this.unlinkImageFile(sessionDir, img.filename);
+            result.removedImages.push(`${session.id}/${img.id}`);
+            continue;
+          }
+          if (imageMatchedTask) {
+            delete img.taskId;
+          }
+        }
+        remainingImages.push(img);
+      }
+
+      if (!sessionChanged) continue;
+
+      if (remainingImages.length === 0) {
+        fs.rmSync(sessionDir, { recursive: true, force: true });
+        result.removedSessions.push(session.id);
+      } else {
+        session.images = remainingImages;
+        session.updatedAt = new Date().toISOString();
+        this.saveSession(session);
+        result.touchedSessions.push(session.id);
+      }
+    }
+
+    return result;
   }
 }

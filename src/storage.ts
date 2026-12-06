@@ -1,5 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { AnnotationStorage } from './annotations.js';
+import {
+  cleanAttachmentBasename,
+  inferMimeType,
+  normalizeOptionalText,
+  sanitizeAttachmentName,
+  validateAttachmentName,
+  writeJsonAtomic,
+} from './fs-utils.js';
 import {
   ActiveBoard,
   Actor,
@@ -13,6 +22,14 @@ import {
   TaskBlastRadius,
   TaskStage,
 } from './types.js';
+
+export {
+  inferMimeType,
+  normalizeOptionalText,
+  sanitizeAttachmentName,
+  validateAttachmentName,
+  writeJsonAtomic,
+};
 
 export const QUESTIONS_CATEGORY_ID = 'cat-questions';
 export const QUESTIONS_CATEGORY_NAME = 'Questions';
@@ -86,109 +103,11 @@ export function normalizeBlastRadius(value: unknown): TaskBlastRadius | undefine
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export function normalizeOptionalText(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed ? trimmed : undefined;
-}
-
-function cleanAttachmentBasename(base: string): string {
-  const replaced = base.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/-+/g, '-');
-  const stripped = replaced.replace(/^[-.]+/, '').replace(/-+$/, '');
-  if (!stripped) return 'attachment.bin';
-  if (stripped.length <= 100) return stripped;
-  const ext = path.posix.extname(stripped);
-  if (ext && ext.length < 24) {
-    const stem = stripped.slice(0, 100 - ext.length).replace(/[-.]+$/, '') || 'attachment';
-    return stem + ext;
-  }
-  return stripped.slice(0, 100);
-}
-
-export function validateAttachmentName(rawName: string): string {
-  const trimmed = typeof rawName === 'string' ? rawName.trim() : '';
-  if (
-    !trimmed ||
-    trimmed.includes('\0') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('..') ||
-    trimmed.startsWith('.') ||
-    /^[a-zA-Z]:/.test(trimmed)
-  ) {
-    throw new Error('Invalid attachment filename: path traversal is not allowed');
-  }
-  return cleanAttachmentBasename(trimmed);
-}
-
-export function sanitizeAttachmentName(rawName: string): string {
-  const normalized = typeof rawName === 'string' ? rawName.replace(/\\/g, '/').trim() : '';
-  const base = path.posix.basename(normalized);
-  return cleanAttachmentBasename(base);
-}
-
-export function inferMimeType(filename: string): string {
-  const ext = path.posix.extname(filename.toLowerCase());
-  switch (ext) {
-    case '.json':
-      return 'application/json';
-    case '.txt':
-    case '.log':
-      return 'text/plain; charset=utf-8';
-    case '.md':
-      return 'text/markdown; charset=utf-8';
-    case '.csv':
-      return 'text/csv; charset=utf-8';
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.gif':
-      return 'image/gif';
-    case '.webp':
-      return 'image/webp';
-    case '.svg':
-      return 'image/svg+xml';
-    default:
-      return 'application/octet-stream';
-  }
-}
-
-function normalizeAttachments(value: unknown, _dirName: string): TaskAttachment[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const out: TaskAttachment[] = [];
-  for (const item of value) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const obj = item as Record<string, unknown>;
-    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
-    const relPath = typeof obj.path === 'string' ? obj.path.replace(/\\/g, '/').trim() : '';
-    if (
-      !name ||
-      !relPath ||
-      relPath.includes('\0') ||
-      relPath.startsWith('/') ||
-      /^[a-zA-Z]:/.test(relPath) ||
-      relPath.split('/').some((seg) => seg === '..')
-    ) {
-      continue;
-    }
-    const mime = normalizeOptionalText(obj.mime);
-    const summary = normalizeOptionalText(obj.summary);
-    out.push({
-      name,
-      path: relPath,
-      ...(mime ? { mime } : {}),
-      ...(summary ? { summary } : {}),
-    });
-  }
-  return out.length > 0 ? out : undefined;
-}
-
 const BACKLOG_JSONC_HEADER = [
   '// cork — Active project backlog (managed by `cork` CLI & local web UI).',
   '// Archive: `.cork/archive.json` (completed tasks — do NOT read unless explicitly asked).',
   '// Attachments: `.cork/attachments/` (externalized context snapshots — read only when triaging/executing a card).',
+  '// Annotations: `.cork/annotations/<sessionId>/session.json` (annotated screenshots — inspect with `cork annotations list --json`, prune with `cork annotations done`).',
   '// Prefer CLI for updates (keeps IDs, timestamps & atomic writes consistent):',
   '//   cork list [--stage inbox|triaged|ready|in_progress|review] [--actionable] --json',
   '//   cork add "<title>" -c "<category>" -p <hold|low|normal|high> [--stage <stage>] [--needs-review] -d "<details>" [--attach <file>] --by agent',
@@ -199,6 +118,7 @@ const BACKLOG_JSONC_HEADER = [
   '//   cork answer <id> "<answer>"',
   '//   cork update <id> [--title ...] [--cat ...] [--prio ...] [--stage ...] [--needs-review|--no-needs-review] [--desc ...] [--attach <file>]',
   '//   cork done <id> [--notes "..."] --by agent  (archives tasks & answered questions; routes tasks with needsReview:true to review unless --force)',
+  '//   cork annotations list [--session <id>] --json  |  cork annotations done <sessionId> [<imageId> [<annotationId>]]',
   '',
 ].join('\n');
 
@@ -302,40 +222,34 @@ function parseJsonc<T>(raw: string): T {
   return JSON.parse(stripJsonc(raw)) as T;
 }
 
-/**
- * Atomically write JSON (with optional leading header) via temp file and rename with retry.
- */
-export function writeJsonAtomic(targetPath: string, data: unknown, header = ''): void {
-  const dir = path.dirname(targetPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-
-  const rand = Math.random().toString(36).slice(2, 6);
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${rand}.tmp`;
-  fs.writeFileSync(tmpPath, header + JSON.stringify(data, null, 2) + '\n', 'utf-8');
-
-  const maxAttempts = 5;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      fs.renameSync(tmpPath, targetPath);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if ((code === 'EPERM' || code === 'EBUSY') && attempt < maxAttempts) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-        continue;
-      }
-      try {
-        if (fs.existsSync(tmpPath)) {
-          fs.unlinkSync(tmpPath);
-        }
-      } catch {
-        // ignore cleanup failure
-      }
-      throw err;
+function normalizeAttachments(value: unknown, _dirName: string): TaskAttachment[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: TaskAttachment[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    const relPath = typeof obj.path === 'string' ? obj.path.replace(/\\/g, '/').trim() : '';
+    if (
+      !name ||
+      !relPath ||
+      relPath.includes('\0') ||
+      relPath.startsWith('/') ||
+      /^[a-zA-Z]:/.test(relPath) ||
+      relPath.split('/').some((seg) => seg === '..')
+    ) {
+      continue;
     }
+    const mime = normalizeOptionalText(obj.mime);
+    const summary = normalizeOptionalText(obj.summary);
+    out.push({
+      name,
+      path: relPath,
+      ...(mime ? { mime } : {}),
+      ...(summary ? { summary } : {}),
+    });
   }
+  return out.length > 0 ? out : undefined;
 }
 
 export class BoardStorage {
@@ -1124,19 +1038,58 @@ export class BoardStorage {
     return { attachment, fullPath };
   }
 
+  private pruneAnnotatedImageAttachments(tasks: Array<Pick<Task, 'attachments'>>): void {
+    const attachmentsRoot = path.resolve(this.attachmentsDir);
+    for (const task of tasks) {
+      if (!Array.isArray(task.attachments) || task.attachments.length === 0) continue;
+      const kept: TaskAttachment[] = [];
+      for (const att of task.attachments) {
+        const isAnnotatedImg =
+          typeof att.mime === 'string' &&
+          att.mime.startsWith('image/') &&
+          typeof att.summary === 'string' &&
+          att.summary.endsWith('annotated image');
+        if (isAnnotatedImg) {
+          try {
+            const fullPath = path.resolve(this.projectRoot, att.path);
+            if (fullPath.startsWith(attachmentsRoot + path.sep) && fs.existsSync(fullPath)) {
+              fs.unlinkSync(fullPath);
+            }
+          } catch {
+            // ignore missing/locked file
+          }
+        } else {
+          kept.push(att);
+        }
+      }
+      if (kept.length > 0) {
+        task.attachments = kept;
+      } else {
+        delete task.attachments;
+      }
+    }
+  }
+
   public deleteTask(id: string): boolean {
     const board = this.readBoard();
-    const before = board.tasks.length;
-    board.tasks = board.tasks.filter((t) => t.id !== id);
-    if (board.tasks.length !== before) {
+    const removedTasks = board.tasks.filter((t) => t.id === id);
+    if (removedTasks.length > 0) {
+      this.pruneAnnotatedImageAttachments(removedTasks);
+      board.tasks = board.tasks.filter((t) => t.id !== id);
       this.saveBoard(board);
+      try {
+        new AnnotationStorage(this.projectRoot, this.dirName).pruneByTaskIds([id]);
+      } catch {
+        // non-fatal if annotations directory is unreadable
+      }
       return true;
     }
 
     const archive = this.readArchive();
-    const archBefore = archive.archived.length;
-    archive.archived = archive.archived.filter((t) => t.id !== id);
-    if (archive.archived.length !== archBefore) {
+    const removedArchived = archive.archived.filter((t) => t.id === id);
+    if (removedArchived.length > 0) {
+      this.pruneAnnotatedImageAttachments(removedArchived);
+      archive.archived = archive.archived.filter((t) => t.id !== id);
       this.saveArchive(archive);
       return true;
     }
@@ -1162,6 +1115,8 @@ export class BoardStorage {
 
     if (toArchive.length === 0) return [];
 
+    this.pruneAnnotatedImageAttachments(toArchive);
+
     const now = new Date().toISOString();
     const newlyArchived: ArchivedTask[] = toArchive.map((t) => ({
       id: t.id,
@@ -1185,6 +1140,13 @@ export class BoardStorage {
 
     this.saveArchive(archive);
     this.saveBoard(board);
+    try {
+      new AnnotationStorage(this.projectRoot, this.dirName).pruneByTaskIds(
+        toArchive.map((t) => t.id)
+      );
+    } catch {
+      // non-fatal if annotations directory is unreadable
+    }
     return newlyArchived;
   }
 

@@ -3,6 +3,7 @@ This project uses `cork` for tasks, bugs, ideas, and human clarifications:
 - **Active backlog:** `.cork/backlog.jsonc` (categories, open tasks, workflow stages, and question cards).
 - **Archive:** `.cork/archive.json` (completed items — do **not** read proactively, only when explicitly asked).
 - **Attachments:** `.cork/attachments/` (externalized context snapshots referenced by `attachments[]` — read only for the ticket you are actively triaging or implementing).
+- **Annotations:** `.cork/annotations/<sessionId>/session.json` (annotated screenshots with pixel & normalized coordinates — inspect via `cork annotations list --json` when working on visual feedback).
 - **Prefer CLI commands** over editing JSONC directly (always inspect items with `cork list --json`, since plain `cork list` omits descriptions, triage specs, and answers):
   - `cork list --json` — inspect active tasks, `blockedBy`, and questions with full context and answers
   - `cork list --stage inbox --json` — inspect raw untriaged captures
@@ -13,6 +14,8 @@ This project uses `cork` for tasks, bugs, ideas, and human clarifications:
   - `cork ask "<question>" [-d "<context/options>"] [--for <taskId>] [-p <hold|low|normal|high>] --by agent` — ask the user a clarifying question (placed in `Questions`)
   - `cork update <id> [--title "..."] [--prio <hold|low|normal|high>] [--stage <inbox|triaged|ready|in_progress|review>] [--needs-review|--no-needs-review] [--cat "<category>"] [--desc "..."]` — update task details
   - `cork done <id> [--notes "..."] --by agent` — archives resolved/answered `type: "question"` cards and regular `type: "task"` cards directly (storing optional `--notes` in the archive); tasks flagged `needsReview: true` are automatically routed to `stage: "review"` for human sign-off unless `--force` is passed
+  - `cork annotations list [--session <id>] --json` — inspect active screenshot annotation sessions, image paths, coordinates, notes, and linked `taskId`s
+  - `cork annotations done <sessionId> [<imageId> [<annotationId>]]` — prune completed annotations, screenshots, or sessions from disk (automatically deletes images once all their annotations are pruned, and empty sessions)
 - **Two-phase Human ↔ Agent workflow:**
   - **Triage pass (read-only):** inspect `cork list --stage inbox --json` and any `.cork/attachments/` snapshots on the ticket, map coupled `files`, `blastRadius`, `acceptance`, and `verifyHint`, then run `cork triage <id> ... --by agent` (or `cork ask ... --for <taskId> --by agent` if ambiguous). Do **not** implement `inbox` or `triaged` tasks until the human approves them to `ready`.
   - **Execution pass:** pull only from `cork list --actionable --json` (`stage: "ready"`), move to `in_progress` if helpful (`cork move <id> in_progress`), inspect/update the pinned `files`, satisfy `acceptance`, and finish with `cork done <id> --notes "..." --by agent` (archives directly by default; automatically routes to `review` when `needsReview: true`, or call `cork review <id> --notes "..." --verify "..." --by agent` explicitly when manual verification is needed).
@@ -22,3 +25,6 @@ This project uses `cork` for tasks, bugs, ideas, and human clarifications:
   - If a task needs a human decision or clarification, **do not guess** — post a question card with `cork ask ... --for <taskId> --by agent`, then **hold off** on that task and continue other unblocked work.
   - Hold off on any task with `blockedBy` non-empty (referenced by an unanswered question `answer: ""`); never mark an unanswered question done.
   - When a question card has a non-empty `answer`, apply the user's answer (update/execute the linked task), then archive the resolved question with `cork done <id> --by agent`.
+- **Image Annotator cleanup:**
+  - If an annotation is linked to a backlog task (`taskId`), finishing the task with `cork done <id> --by agent` automatically prunes its linked annotations, screenshot images (both in `.cork/annotations/` and `.cork/attachments/`), and empty sessions (unless routed to `review` via `needsReview`).
+  - If working directly from `.cork/annotations/` without a backlog task, always run `cork annotations done <sessionId> <imageId> <annotationId>` (or `<sessionId> <imageId>` / `<sessionId>`) after completing the work so completed screenshots do not bloat the repo.

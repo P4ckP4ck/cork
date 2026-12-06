@@ -11,8 +11,8 @@ const annotatorState = {
   pendingDeleteSessionId: null,
   pendingDeleteSessionTimer: null,
   dragState: null, // { startPx, currentPx, startClient, moved }
-  saveTimer: null,
-  savingAnnId: null,
+  popoverAnnKey: null,
+  textSaves: new Map(), // key -> { sessionId, imgId, annId, latestText, revision, ackedRevision, timer, inFlight, inFlightPromise, hasError, cancelled }
   displayStream: null,
   displayVideo: null,
   listenersAttached: false,
@@ -35,6 +35,85 @@ function getSelectedAnnotation() {
   const img = getActiveAnnotationImage();
   if (!img || !annotatorState.selectedAnnId) return null;
   return (img.annotations || []).find((a) => a.id === annotatorState.selectedAnnId) || null;
+}
+
+function makeAnnotationTextKey(sessionId, imgId, annId) {
+  if (!sessionId || !imgId || !annId) return null;
+  return `${sessionId}\0${imgId}\0${annId}`;
+}
+
+function getSelectedAnnotationKey() {
+  return makeAnnotationTextKey(
+    annotatorState.activeSession?.id,
+    getActiveAnnotationImage()?.id,
+    annotatorState.selectedAnnId
+  );
+}
+
+function findAnnotationInSession(session, imgId, annId) {
+  if (!session || !Array.isArray(session.images) || !imgId || !annId) return null;
+  const img = session.images.find((item) => item.id === imgId);
+  if (!img || !Array.isArray(img.annotations)) return null;
+  const ann = img.annotations.find((item) => item.id === annId);
+  return ann ? { img, ann } : null;
+}
+
+function applyLocalTextDraftsToSession(session) {
+  if (!session || !Array.isArray(session.images)) return session;
+  for (const entry of annotatorState.textSaves.values()) {
+    if (entry.cancelled || entry.sessionId !== session.id) continue;
+    const match = findAnnotationInSession(session, entry.imgId, entry.annId);
+    if (match) {
+      match.ann.text = entry.latestText;
+    }
+  }
+  const activeEl = document.activeElement;
+  if (
+    activeEl &&
+    activeEl.id === 'ann-popover-text' &&
+    typeof activeEl.value === 'string' &&
+    annotatorState.popoverAnnKey
+  ) {
+    const parts = annotatorState.popoverAnnKey.split('\0');
+    if (parts.length === 3 && parts[0] === session.id) {
+      const match = findAnnotationInSession(session, parts[1], parts[2]);
+      if (match) {
+        match.ann.text = activeEl.value;
+      }
+    }
+  }
+  return session;
+}
+
+function setActiveAnnotationSession(session) {
+  annotatorState.activeSession = session ? applyLocalTextDraftsToSession(session) : null;
+  return annotatorState.activeSession;
+}
+
+function cancelAnnotationTextSaves(predicate) {
+  for (const [key, entry] of annotatorState.textSaves.entries()) {
+    if (!predicate(entry, key)) continue;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.cancelled = true;
+    annotatorState.textSaves.delete(key);
+  }
+}
+
+function updatePopoverSaveStatus(annKey) {
+  if (!annKey || getSelectedAnnotationKey() !== annKey) return;
+  const statusEl = document.getElementById('ann-popover-status');
+  if (!statusEl) return;
+  const entry = annotatorState.textSaves.get(annKey);
+  if (entry?.hasError) {
+    statusEl.textContent = 'Save failed';
+  } else if (entry && (entry.timer || entry.inFlight || entry.revision !== entry.ackedRevision)) {
+    statusEl.textContent = 'Saving...';
+  } else {
+    statusEl.textContent = 'Saved';
+  }
 }
 
 function updateAnnotatorTabCount() {
@@ -86,9 +165,9 @@ async function loadAnnotatorState(forceSessionId) {
   }
 
   if (targetSessionId) {
-    await loadAnnotationSession(targetSessionId);
+    await loadAnnotationSession(targetSessionId, { allowFallback: false });
   } else {
-    annotatorState.activeSession = null;
+    setActiveAnnotationSession(null);
     annotatorState.activeImageId = null;
     annotatorState.selectedAnnId = null;
     renderAnnotator();
@@ -97,10 +176,19 @@ async function loadAnnotatorState(forceSessionId) {
 }
 
 async function loadAnnotationSession(sessionId, options) {
-  const session = await api(
-    withProject(`/api/annotations/sessions/${encodeURIComponent(sessionId)}`)
-  );
-  annotatorState.activeSession = session;
+  let session;
+  try {
+    session = await api(
+      withProject(`/api/annotations/sessions/${encodeURIComponent(sessionId)}`)
+    );
+  } catch (err) {
+    if (options?.allowFallback !== false) {
+      await loadAnnotatorState();
+      return;
+    }
+    throw err;
+  }
+  setActiveAnnotationSession(session);
   const imgs = Array.isArray(session.images) ? session.images : [];
   if (options && options.selectImageId) {
     annotatorState.activeImageId = options.selectImageId;
@@ -124,7 +212,7 @@ async function ensureActiveSession() {
     method: 'POST',
     body: JSON.stringify({}),
   });
-  annotatorState.activeSession = created;
+  setActiveAnnotationSession(created);
   annotatorState.activeImageId = null;
   annotatorState.selectedAnnId = null;
   const listRes = await api(withProject('/api/annotations/sessions'));
@@ -135,14 +223,14 @@ async function ensureActiveSession() {
 }
 
 async function createAnnotationSession() {
-  flushPendingAnnotationTextSave();
+  await flushPendingAnnotationTextSave();
   const created = await api(withProject('/api/annotations/sessions'), {
     method: 'POST',
     body: JSON.stringify({}),
   });
   const listRes = await api(withProject('/api/annotations/sessions'));
   annotatorState.sessions = Array.isArray(listRes.sessions) ? listRes.sessions : [];
-  annotatorState.activeSession = created;
+  setActiveAnnotationSession(created);
   annotatorState.activeImageId = null;
   annotatorState.selectedAnnId = null;
   renderAnnotator();
@@ -152,7 +240,7 @@ async function createAnnotationSession() {
 
 async function onAnnotationSessionChange(sessionId) {
   if (!sessionId) return;
-  flushPendingAnnotationTextSave();
+  await flushPendingAnnotationTextSave();
   annotatorState.selectedAnnId = null;
   annotatorState.activeImageId = null;
   await loadAnnotationSession(sessionId);
@@ -190,7 +278,7 @@ async function commitRenameAnnotationSession() {
       body: JSON.stringify({ name: nextName }),
     }
   );
-  annotatorState.activeSession = updated;
+  setActiveAnnotationSession(updated);
   const listRes = await api(withProject('/api/annotations/sessions'));
   annotatorState.sessions = Array.isArray(listRes.sessions) ? listRes.sessions : [];
   renderAnnotatorToolbar();
@@ -222,10 +310,11 @@ async function handleDeleteAnnotationSession() {
   }
   clearTimeout(annotatorState.pendingDeleteSessionTimer);
   annotatorState.pendingDeleteSessionId = null;
+  cancelAnnotationTextSaves((entry) => entry.sessionId === session.id);
   await api(withProject(`/api/annotations/sessions/${encodeURIComponent(session.id)}`), {
     method: 'DELETE',
   });
-  annotatorState.activeSession = null;
+  setActiveAnnotationSession(null);
   annotatorState.activeImageId = null;
   annotatorState.selectedAnnId = null;
   showToast(`Deleted ${session.name}`);
@@ -391,7 +480,7 @@ async function snapScreenshot() {
       body: JSON.stringify({ sessionId: session.id }),
     });
     if (res.session) {
-      annotatorState.activeSession = res.session;
+      setActiveAnnotationSession(res.session);
       annotatorState.activeImageId = res.image?.id || annotatorState.activeImageId;
       annotatorState.selectedAnnId = null;
       await refreshSessionsSummaryOnly();
@@ -468,7 +557,7 @@ async function captureFrameFromDisplayStream(sessionId) {
     }
   );
   if (res.session) {
-    annotatorState.activeSession = res.session;
+    setActiveAnnotationSession(res.session);
     annotatorState.activeImageId = res.image?.id || annotatorState.activeImageId;
     annotatorState.selectedAnnId = null;
     await refreshSessionsSummaryOnly();
@@ -529,7 +618,7 @@ async function uploadAnnotationImageFiles(files, sourceLabel) {
     if (data.image) lastImageId = data.image.id;
   }
   if (lastSession) {
-    annotatorState.activeSession = lastSession;
+    setActiveAnnotationSession(lastSession);
     if (lastImageId) annotatorState.activeImageId = lastImageId;
     annotatorState.selectedAnnId = null;
     await refreshSessionsSummaryOnly();
@@ -539,7 +628,7 @@ async function uploadAnnotationImageFiles(files, sourceLabel) {
 }
 
 function selectAnnotationImage(imageId) {
-  flushPendingAnnotationTextSave();
+  void flushPendingAnnotationTextSave();
   annotatorState.activeImageId = imageId;
   annotatorState.selectedAnnId = null;
   renderAnnotator();
@@ -560,13 +649,14 @@ async function deleteCurrentAnnotationImage() {
   if (!session || !img) return;
   const imgs = session.images || [];
   const idx = imgs.findIndex((i) => i.id === img.id);
+  cancelAnnotationTextSaves((entry) => entry.sessionId === session.id && entry.imgId === img.id);
   const res = await api(
     withProject(
       `/api/annotations/sessions/${encodeURIComponent(session.id)}/images/${encodeURIComponent(img.id)}`
     ),
     { method: 'DELETE' }
   );
-  annotatorState.activeSession = res.session || session;
+  setActiveAnnotationSession(res.session || session);
   const nextImgs = annotatorState.activeSession.images || [];
   if (nextImgs.length === 0) {
     annotatorState.activeImageId = null;
@@ -675,7 +765,7 @@ async function onStagePointerUp(e) {
   const img = getActiveAnnotationImage();
   if (!session || !img) return;
 
-  flushPendingAnnotationTextSave();
+  await flushPendingAnnotationTextSave();
 
   let payload;
   if (drag.moved || distScreen >= ANN_DRAG_THRESHOLD_PX) {
@@ -699,7 +789,7 @@ async function onStagePointerUp(e) {
       body: JSON.stringify(payload),
     }
   );
-  if (res.session) annotatorState.activeSession = res.session;
+  if (res.session) setActiveAnnotationSession(res.session);
   annotatorState.selectedAnnId = res.annotation?.id || null;
   await refreshSessionsSummaryOnly();
   renderAnnotator();
@@ -732,7 +822,9 @@ function renderDraftBoxOverlay() {
 
 /* Annotation Selection & Floating Textblock Popover */
 function selectAnnotationAndOpenPopover(annId) {
-  flushPendingAnnotationTextSave();
+  if (annotatorState.selectedAnnId && annotatorState.selectedAnnId !== annId) {
+    void flushPendingAnnotationTextSave();
+  }
   annotatorState.selectedAnnId = annId;
   renderAnnotatorStage();
   renderAnnotatorSidebar();
@@ -740,8 +832,9 @@ function selectAnnotationAndOpenPopover(annId) {
 }
 
 function closeAnnotationPopover() {
-  flushPendingAnnotationTextSave();
+  void flushPendingAnnotationTextSave();
   annotatorState.selectedAnnId = null;
+  annotatorState.popoverAnnKey = null;
   const pop = document.getElementById('ann-popover');
   if (pop) pop.classList.remove('open');
   renderAnnotatorStage();
@@ -752,30 +845,41 @@ function openAnnotationPopover(shouldFocus) {
   const pop = document.getElementById('ann-popover');
   const viewport = document.getElementById('ann-viewport');
   const imgEl = document.getElementById('ann-stage-img');
+  const session = annotatorState.activeSession;
   const activeImg = getActiveAnnotationImage();
   const ann = getSelectedAnnotation();
-  if (!pop || !viewport || !imgEl || !activeImg || !ann) {
+  if (!pop || !viewport || !imgEl || !session || !activeImg || !ann) {
+    annotatorState.popoverAnnKey = null;
     if (pop) pop.classList.remove('open');
     return;
   }
 
+  const annKey = makeAnnotationTextKey(session.id, activeImg.id, ann.id);
+  const isSameAnn = pop.classList.contains('open') && annotatorState.popoverAnnKey === annKey;
   const coordsEl = document.getElementById('ann-popover-coords');
-  const statusEl = document.getElementById('ann-popover-status');
   const textarea = document.getElementById('ann-popover-text');
+  const isEditingThisTextarea =
+    isSameAnn && Boolean(textarea && document.activeElement === textarea);
+
   if (coordsEl) {
     coordsEl.textContent =
       ann.kind === 'box'
         ? `box (${ann.x}, ${ann.y}) ${ann.w}×${ann.h}`
         : `point (${ann.x}, ${ann.y})`;
   }
-  if (statusEl) statusEl.textContent = 'Saved';
-  if (textarea) {
-    textarea.value = ann.text || '';
+  if (textarea && !isEditingThisTextarea) {
+    const pending = annKey ? annotatorState.textSaves.get(annKey) : null;
+    const nextVal = pending ? pending.latestText : (ann.text || '');
+    if (textarea.value !== nextVal) {
+      textarea.value = nextVal;
+    }
   }
 
+  annotatorState.popoverAnnKey = annKey;
   pop.classList.add('open');
+  updatePopoverSaveStatus(annKey);
   positionAnnotationPopover(ann, activeImg, imgEl, viewport, pop);
-  if (shouldFocus && textarea) {
+  if (shouldFocus && textarea && document.activeElement !== textarea) {
     textarea.focus();
     textarea.setSelectionRange(textarea.value.length, textarea.value.length);
   }
@@ -801,23 +905,63 @@ function positionAnnotationPopover(ann, activeImg, imgEl, viewport, pop) {
   pop.style.top = `${Math.round(top)}px`;
 }
 
+function updateSidebarAnnotationPreview(annId, text) {
+  const itemTextEl =
+    typeof document.querySelector === 'function'
+      ? document.querySelector(`.ann-item[data-ann-sidebar-id="${annId}"] .ann-item-text`)
+      : null;
+  if (!itemTextEl) {
+    renderAnnotatorSidebar();
+    return;
+  }
+  const noteText = (text || '').trim();
+  itemTextEl.classList.toggle('empty', !noteText);
+  itemTextEl.textContent = noteText || 'Click to add note...';
+}
+
 function onAnnotationTextInput() {
   const ann = getSelectedAnnotation();
   const textarea = document.getElementById('ann-popover-text');
-  const statusEl = document.getElementById('ann-popover-status');
-  if (!ann || !textarea) return;
-  ann.text = textarea.value;
-  if (statusEl) statusEl.textContent = 'Saving...';
-  renderAnnotatorSidebar();
-
-  clearTimeout(annotatorState.saveTimer);
   const sessionId = annotatorState.activeSession?.id;
   const imgId = getActiveAnnotationImage()?.id;
-  const annId = ann.id;
+  const key = makeAnnotationTextKey(sessionId, imgId, ann?.id);
+  if (!ann || !textarea || !key) return;
+
   const nextText = textarea.value;
-  annotatorState.saveTimer = setTimeout(() => {
-    void persistAnnotationText(sessionId, imgId, annId, nextText);
+  ann.text = nextText;
+  annotatorState.popoverAnnKey = key;
+  updateSidebarAnnotationPreview(ann.id, nextText);
+
+  let entry = annotatorState.textSaves.get(key);
+  if (!entry || entry.cancelled) {
+    entry = {
+      sessionId,
+      imgId,
+      annId: ann.id,
+      latestText: nextText,
+      revision: 0,
+      ackedRevision: 0,
+      timer: null,
+      inFlight: false,
+      inFlightPromise: null,
+      hasError: false,
+      cancelled: false,
+    };
+    annotatorState.textSaves.set(key, entry);
+  }
+  entry.latestText = nextText;
+  entry.revision += 1;
+  entry.hasError = false;
+  entry.cancelled = false;
+
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+  }
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    void drainAnnotationTextSave(key);
   }, 250);
+  updatePopoverSaveStatus(key);
 }
 
 function onAnnotationTextKeydown(e) {
@@ -832,46 +976,96 @@ function onAnnotationTextKeydown(e) {
 }
 
 function flushPendingAnnotationTextSave() {
-  if (!annotatorState.saveTimer) return;
-  clearTimeout(annotatorState.saveTimer);
-  annotatorState.saveTimer = null;
-  const sessionId = annotatorState.activeSession?.id;
-  const imgId = getActiveAnnotationImage()?.id;
-  const ann = getSelectedAnnotation();
-  const textarea = document.getElementById('ann-popover-text');
-  if (sessionId && imgId && ann && textarea) {
-    void persistAnnotationText(sessionId, imgId, ann.id, textarea.value);
+  const promises = [];
+  for (const [key, entry] of annotatorState.textSaves.entries()) {
+    if (entry.cancelled) continue;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (entry.inFlight || entry.revision !== entry.ackedRevision) {
+      promises.push(drainAnnotationTextSave(key));
+    }
   }
+  if (promises.length === 0) return Promise.resolve();
+  return Promise.all(promises).then(() => undefined);
 }
 
-async function persistAnnotationText(sessionId, imgId, annId, text) {
-  if (!sessionId || !imgId || !annId) return;
-  annotatorState.saveTimer = null;
-  try {
-    const res = await api(
-      withProject(
-        `/api/annotations/sessions/${encodeURIComponent(sessionId)}/images/${encodeURIComponent(imgId)}/annotations/${encodeURIComponent(annId)}`
-      ),
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ text }),
+function drainAnnotationTextSave(key) {
+  const entry = annotatorState.textSaves.get(key);
+  if (!entry || entry.cancelled) return Promise.resolve();
+  if (entry.inFlight && entry.inFlightPromise) return entry.inFlightPromise;
+  if (entry.revision === entry.ackedRevision) {
+    if (!entry.timer && !entry.hasError) {
+      annotatorState.textSaves.delete(key);
+    }
+    updatePopoverSaveStatus(key);
+    return Promise.resolve();
+  }
+
+  entry.inFlight = true;
+  updatePopoverSaveStatus(key);
+
+  const runPromise = (async () => {
+    try {
+      while (!entry.cancelled && entry.revision !== entry.ackedRevision) {
+        const sentRevision = entry.revision;
+        const textToSend = entry.latestText;
+        const res = await api(
+          withProject(
+            `/api/annotations/sessions/${encodeURIComponent(entry.sessionId)}/images/${encodeURIComponent(entry.imgId)}/annotations/${encodeURIComponent(entry.annId)}`
+          ),
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ text: textToSend }),
+          }
+        );
+        if (entry.cancelled) return;
+        entry.ackedRevision = sentRevision;
+        entry.hasError = false;
+
+        if (annotatorState.activeSession?.id === entry.sessionId) {
+          const match = findAnnotationInSession(
+            annotatorState.activeSession,
+            entry.imgId,
+            entry.annId
+          );
+          if (match) {
+            if (res.annotation?.updatedAt) {
+              match.ann.updatedAt = res.annotation.updatedAt;
+            }
+            if (entry.revision === sentRevision) {
+              match.ann.text = textToSend;
+            }
+          }
+          if (res.session?.updatedAt) {
+            annotatorState.activeSession.updatedAt = res.session.updatedAt;
+          }
+        }
+
+        if (entry.revision !== sentRevision && entry.timer) {
+          break;
+        }
       }
-    );
-    if (res.session && annotatorState.activeSession?.id === sessionId) {
-      // Preserve live text if user kept typing during network flight
-      const liveVal = document.getElementById('ann-popover-text')?.value;
-      annotatorState.activeSession = res.session;
-      if (annotatorState.selectedAnnId === annId && typeof liveVal === 'string') {
-        const current = getSelectedAnnotation();
-        if (current) current.text = liveVal;
+    } catch {
+      if (!entry.cancelled) {
+        entry.hasError = true;
+        updatePopoverSaveStatus(key);
+      }
+    } finally {
+      entry.inFlight = false;
+      entry.inFlightPromise = null;
+      if (!entry.cancelled && !entry.hasError && !entry.timer && entry.revision === entry.ackedRevision) {
+        annotatorState.textSaves.delete(key);
+      }
+      if (!entry.cancelled) {
+        updatePopoverSaveStatus(key);
       }
     }
-    const statusEl = document.getElementById('ann-popover-status');
-    if (statusEl) statusEl.textContent = 'Saved';
-  } catch {
-    const statusEl = document.getElementById('ann-popover-status');
-    if (statusEl) statusEl.textContent = 'Save failed';
-  }
+  })();
+
+  entry.inFlightPromise = runPromise;
+  return runPromise;
 }
 
 async function deleteAnnotationById(annId) {
@@ -879,17 +1073,19 @@ async function deleteAnnotationById(annId) {
   const img = getActiveAnnotationImage();
   const targetId = annId || annotatorState.selectedAnnId;
   if (!session || !img || !targetId) return;
-  clearTimeout(annotatorState.saveTimer);
-  annotatorState.saveTimer = null;
+  cancelAnnotationTextSaves(
+    (entry) => entry.sessionId === session.id && entry.imgId === img.id && entry.annId === targetId
+  );
   const res = await api(
     withProject(
       `/api/annotations/sessions/${encodeURIComponent(session.id)}/images/${encodeURIComponent(img.id)}/annotations/${encodeURIComponent(targetId)}`
     ),
     { method: 'DELETE' }
   );
-  if (res.session) annotatorState.activeSession = res.session;
+  if (res.session) setActiveAnnotationSession(res.session);
   if (annotatorState.selectedAnnId === targetId) {
     annotatorState.selectedAnnId = null;
+    annotatorState.popoverAnnKey = null;
   }
   await refreshSessionsSummaryOnly();
   renderAnnotator();
@@ -903,7 +1099,7 @@ async function createTaskFromAnnotationImage() {
     showToast('Capture or import an image first');
     return;
   }
-  flushPendingAnnotationTextSave();
+  await flushPendingAnnotationTextSave();
   const res = await api(
     withProject(`/api/annotations/sessions/${encodeURIComponent(session.id)}/create-task`),
     {
@@ -911,7 +1107,7 @@ async function createTaskFromAnnotationImage() {
       body: JSON.stringify({ imageId: img.id }),
     }
   );
-  if (res.session) annotatorState.activeSession = res.session;
+  if (res.session) setActiveAnnotationSession(res.session);
   await Promise.all([loadBoard(), loadProjects(), refreshSessionsSummaryOnly()]);
   renderAnnotator();
   showToast(`Created task ${res.task?.id || ''} from ${img.filename}`);
@@ -1058,6 +1254,7 @@ function renderAnnotatorStage() {
   const activeImg = getActiveAnnotationImage();
 
   if (!session || !activeImg) {
+    annotatorState.popoverAnnKey = null;
     if (emptyEl) emptyEl.style.display = 'block';
     if (stageInner) stageInner.style.display = 'none';
     if (popEl) popEl.classList.remove('open');
@@ -1118,8 +1315,9 @@ function renderAnnotatorStage() {
 
   if (annotatorState.selectedAnnId && getSelectedAnnotation()) {
     openAnnotationPopover(false);
-  } else if (popEl) {
-    popEl.classList.remove('open');
+  } else {
+    annotatorState.popoverAnnKey = null;
+    if (popEl) popEl.classList.remove('open');
   }
 }
 
@@ -1151,7 +1349,7 @@ function renderAnnotatorSidebar() {
           : `point (${ann.x}, ${ann.y})`;
       const noteText = (ann.text || '').trim();
       return `
-        <div class="ann-item${selected ? ' selected' : ''}" onclick="selectAnnotationAndOpenPopover('${esc(ann.id)}')">
+        <div class="ann-item${selected ? ' selected' : ''}" data-ann-sidebar-id="${esc(ann.id)}" onclick="selectAnnotationAndOpenPopover('${esc(ann.id)}')">
           <div class="ann-item-head">
             <span class="ann-item-title">
               <span class="ann-item-num">${idx + 1}</span>
@@ -1274,6 +1472,96 @@ function handleAnnotatorSseEvent(e) {
     return;
   }
 
+  if (payload.action === 'annotation-updated') {
+    if (activeTab !== 'annotator' || annotatorState.activeSession?.id !== payload.sessionId) {
+      return;
+    }
+    if (payload.imageId && payload.annotation?.id) {
+      const match = findAnnotationInSession(
+        annotatorState.activeSession,
+        payload.imageId,
+        payload.annotation.id
+      );
+      if (match) {
+        const remote = payload.annotation;
+        const ann = match.ann;
+        const key = makeAnnotationTextKey(payload.sessionId, payload.imageId, remote.id);
+        const hasLocalEdit =
+          (key && annotatorState.textSaves.has(key)) ||
+          (annotatorState.popoverAnnKey === key &&
+            document.activeElement?.id === 'ann-popover-text');
+
+        if (hasLocalEdit) {
+          if (typeof remote.x === 'number') ann.x = remote.x;
+          if (typeof remote.y === 'number') ann.y = remote.y;
+          if (typeof remote.w === 'number') ann.w = remote.w;
+          if (typeof remote.h === 'number') ann.h = remote.h;
+          if (typeof remote.nx === 'number') ann.nx = remote.nx;
+          if (typeof remote.ny === 'number') ann.ny = remote.ny;
+          if (typeof remote.nw === 'number') ann.nw = remote.nw;
+          if (typeof remote.nh === 'number') ann.nh = remote.nh;
+          if ('taskId' in remote) ann.taskId = remote.taskId;
+          if (remote.updatedAt) ann.updatedAt = remote.updatedAt;
+          return;
+        }
+
+        const geomChanged =
+          ann.x !== remote.x ||
+          ann.y !== remote.y ||
+          ann.w !== remote.w ||
+          ann.h !== remote.h ||
+          ann.nx !== remote.nx ||
+          ann.ny !== remote.ny ||
+          ann.nw !== remote.nw ||
+          ann.nh !== remote.nh;
+        const metaChanged = (ann.taskId || null) !== (remote.taskId || null);
+        const textChanged = (ann.text || '') !== (remote.text || '');
+
+        Object.assign(ann, remote);
+
+        if (!geomChanged && !metaChanged && !textChanged) {
+          return;
+        }
+
+        const activeImg = getActiveAnnotationImage();
+        if (activeImg && activeImg.id === payload.imageId) {
+          if (geomChanged) {
+            renderAnnotatorStage();
+          } else if (annotatorState.selectedAnnId === remote.id) {
+            openAnnotationPopover(false);
+          }
+          if (textChanged || metaChanged || geomChanged) {
+            if (!geomChanged && !metaChanged && textChanged) {
+              updateSidebarAnnotationPreview(remote.id, remote.text || '');
+            } else {
+              renderAnnotatorSidebar();
+            }
+          }
+        }
+        return;
+      }
+    }
+    void loadAnnotationSession(payload.sessionId);
+    return;
+  }
+
+  if (payload.action === 'annotation-deleted' && payload.sessionId) {
+    cancelAnnotationTextSaves(
+      (entry) =>
+        entry.sessionId === payload.sessionId &&
+        (!payload.imageId || entry.imgId === payload.imageId) &&
+        (!payload.annotationId || entry.annId === payload.annotationId)
+    );
+  } else if (payload.action === 'image-deleted' && payload.sessionId) {
+    cancelAnnotationTextSaves(
+      (entry) =>
+        entry.sessionId === payload.sessionId &&
+        (!payload.imageId || entry.imgId === payload.imageId)
+    );
+  } else if (payload.action === 'session-deleted' && payload.sessionId) {
+    cancelAnnotationTextSaves((entry) => entry.sessionId === payload.sessionId);
+  }
+
   void refreshSessionsSummaryOnly();
 
   if (payload.action === 'image-added' && payload.sessionId) {
@@ -1290,6 +1578,18 @@ function handleAnnotatorSseEvent(e) {
     return;
   }
 
+  if (payload.action === 'fs-changed') {
+    if (activeTab === 'annotator' && document.activeElement?.id !== 'ann-popover-text') {
+      void loadAnnotatorState();
+    }
+    return;
+  }
+
+  if (activeTab === 'annotator' && !annotatorState.activeSession && payload.action === 'session-created') {
+    void loadAnnotatorState(payload.sessionId);
+    return;
+  }
+
   if (activeTab === 'annotator' && annotatorState.activeSession?.id === payload.sessionId) {
     if (payload.action === 'session-deleted') {
       void loadAnnotatorState();
@@ -1302,13 +1602,13 @@ function handleAnnotatorSseEvent(e) {
 function onAnnotatorProjectSwitch() {
   annotatorState.loadedForProject = null;
   annotatorState.sessions = [];
-  annotatorState.activeSession = null;
+  setActiveAnnotationSession(null);
   annotatorState.activeImageId = null;
   annotatorState.selectedAnnId = null;
+  annotatorState.popoverAnnKey = null;
   annotatorState.recordingHotkey = false;
   annotatorState.renamingSession = false;
-  clearTimeout(annotatorState.saveTimer);
-  annotatorState.saveTimer = null;
+  cancelAnnotationTextSaves(() => true);
 
   if (activeTab === 'annotator') {
     void loadAnnotatorState();
