@@ -1,5 +1,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/**
+ * Resolve the directory containing the current module safely.
+ * Falls back gracefully when realpathSync fails (e.g. Bun standalone executables using virtual /$bunfs paths).
+ */
+export function resolveModuleDir(metaUrl: string): string {
+  try {
+    const filePath = fileURLToPath(metaUrl);
+    try {
+      return path.dirname(fs.realpathSync(filePath));
+    } catch {
+      return path.dirname(filePath);
+    }
+  } catch {
+    return process.execPath ? path.dirname(process.execPath) : process.cwd();
+  }
+}
 
 export function normalizeOptionalText(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;

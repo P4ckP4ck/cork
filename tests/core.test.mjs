@@ -31,6 +31,7 @@ let readServerInfo;
 let stopRunningServer;
 let writeSyncConfig;
 let clearSyncConfig;
+let resolveModuleDir;
 
 function createProjectDir(prefix) {
   return fs.mkdtempSync(path.join(tempRoot, prefix));
@@ -344,6 +345,7 @@ describe('cork core test suite', () => {
       "export { AGENT_SNIPPET, getAgentInstructionStatus, injectAgentInstructions } from './src/agent-instructions.ts';",
       "export { startServer } from './src/server.ts';",
       "export { writeSyncConfig, clearSyncConfig } from './src/sync.ts';",
+      "export { resolveModuleDir } from './src/fs-utils.ts';",
     ].join('\n');
 
     await esbuild.build({
@@ -379,6 +381,7 @@ describe('cork core test suite', () => {
     startServer = mod.startServer;
     writeSyncConfig = mod.writeSyncConfig;
     clearSyncConfig = mod.clearSyncConfig;
+    resolveModuleDir = mod.resolveModuleDir;
   });
 
   after(() => {
@@ -2797,5 +2800,22 @@ describe('cork core test suite', () => {
     assert.ok(AGENT_SNIPPET.includes('needsReview'));
     assert.ok(AGENT_SNIPPET.includes('cork annotations list'));
     assert.ok(AGENT_SNIPPET.includes('cork annotations done'));
+  });
+
+  it('resolveModuleDir safely resolves existing, non-existent, and virtual URLs', () => {
+    const existingUrl = pathToFileURL(path.join(repoRoot, 'package.json')).href;
+    assert.equal(resolveModuleDir(existingUrl), fs.realpathSync(repoRoot));
+
+    const missingVirtualFile = path.join(tempRoot, 'virtual-bunfs', 'cork-bin');
+    const missingVirtualUrl = pathToFileURL(missingVirtualFile).href;
+    assert.equal(resolveModuleDir(missingVirtualUrl), path.join(tempRoot, 'virtual-bunfs'));
+
+    const nonFileResult = resolveModuleDir('bunfs://root/cork');
+    assert.equal(typeof nonFileResult, 'string');
+    assert.ok(nonFileResult.length > 0);
+    assert.equal(
+      nonFileResult,
+      process.execPath ? path.dirname(process.execPath) : process.cwd()
+    );
   });
 });

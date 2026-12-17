@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { resolveModuleDir } from './fs-utils.js';
 import { getCorkHomeDir } from './registry.js';
 import { renderQrTerminal } from './qr.js';
 import { writeJsonAtomic } from './storage.js';
@@ -14,7 +14,7 @@ declare const __CORK_MOBILE_SW__: string | undefined;
 declare const __CORK_MOBILE_ICON_192__: string | undefined;
 declare const __CORK_MOBILE_ICON_512__: string | undefined;
 
-const __dirname = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+const __dirname = resolveModuleDir(import.meta.url);
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const PROJECT_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;

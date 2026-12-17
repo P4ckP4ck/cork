@@ -3,7 +3,6 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { exec } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import {
   getAgentInstructionStatus,
   injectAgentInstructions,
@@ -21,6 +20,7 @@ import {
   readCaptureConfig,
   writeCaptureConfig,
 } from './capture.js';
+import { resolveModuleDir } from './fs-utils.js';
 import { renderQrSvg } from './qr.js';
 import {
   clearServerInfo,
@@ -56,7 +56,7 @@ import { AnnotationKind, CardType, CaptureTargetMode, SyncConfig, TaskStage } fr
 
 declare const __CORK_UI_HTML__: string | undefined;
 
-const __dirname = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+const __dirname = resolveModuleDir(import.meta.url);
 
 export interface StartServerOptions {
   port?: number;
